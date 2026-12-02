@@ -1,0 +1,37 @@
+{
+  "colab_exe": "",
+  "proxy_url": "",
+  "keepalive_interval_sec": 600,
+  "minimize_to_tray": true,
+  "close_action": "ask",
+  "theme": "light",
+  "preset_scripts": [
+    {
+      "id": "preset_gpu_env",
+      "name": "GPU 与磁盘体检",
+      "description": "查看显卡型号、显存、内存与磁盘空间",
+      "language": "bash",
+      "command": "nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv && free -h && df -h /content",
+      "log_path": "/tmp/colab_env_check.log",
+      "mount_drive_first": false
+    },
+    {
+      "id": "preset_drive_ls",
+      "name": "查看云盘目录",
+      "description": "检查 /content 与 Google Drive 挂载目录",
+      "language": "bash",
+      "command": "ls -la /content && ls -la /content/drive/MyDrive 2>&1 || true",
+      "log_path": "/tmp/colab_drive_ls.log",
+      "mount_drive_first": false
+    },
+    {
+      "id": "preset_7c3e8717",
+      "name": "L4 一件冷启动",
+      "description": "",
+      "language": "bash",
+      "command": "bash /content/drive/MyDrive/AI_Workstation/start_l4_h3.sh",
+      "log_path": "/tmp/colab_task.log",
+      "mount_drive_first": true
+    }
+  ]
+}

@@ -1,0 +1,258 @@
+# -*- coding: utf-8 -*-
+"""应用配置管理与代理环境构造。"""
+
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import uuid
+from pathlib import Path
+from typing import Any
+
+APP_ROOT = Path(__file__).resolve().parent.parent
+CONFIG_PATH = APP_ROOT / "config.json"
+
+DEFAULT_PRESET_SCRIPTS: list[dict[str, Any]] = [
+    {
+        "id": "preset_gpu_env",
+        "name": "GPU 与磁盘体检",
+        "description": "查看显卡型号、显存、内存与磁盘空间",
+        "language": "bash",
+        "command": "nvidia-smi --query-gpu=name,memory.used,memory.total,utilization.gpu --format=csv && free -h && df -h /content",
+        "log_path": "/tmp/colab_env_check.log",
+        "mount_drive_first": False,
+    },
+    {
+        "id": "preset_drive_ls",
+        "name": "查看云盘目录",
+        "description": "检查 /content 与 Google Drive 挂载目录",
+        "language": "bash",
+        "command": "ls -la /content && ls -la /content/drive/MyDrive 2>&1 || true",
+        "log_path": "/tmp/colab_drive_ls.log",
+        "mount_drive_first": False,
+    },
+]
+
+DEFAULT_CONFIG: dict[str, Any] = {
+    "colab_exe": "",
+    "proxy_url": "",
+    "keepalive_interval_sec": 600,
+    "minimize_to_tray": True,
+    "close_action": "ask",
+    "browser_authuser": "",
+    "theme": "light",
+    "preset_scripts": DEFAULT_PRESET_SCRIPTS,
+}
+
+
+def _normalize_preset(item: dict[str, Any]) -> dict[str, Any]:
+    lang = str(item.get("language") or "bash").lower()
+    if lang not in ("bash", "python"):
+        lang = "bash"
+    return {
+        "id": str(item.get("id") or f"preset_{uuid.uuid4().hex[:8]}"),
+        "name": str(item.get("name") or "未命名指令").strip(),
+        "description": str(item.get("description") or "").strip(),
+        "language": lang,
+        "command": str(item.get("command") or ""),
+        "log_path": str(item.get("log_path") or "/tmp/colab_task.log").strip() or "/tmp/colab_task.log",
+        "mount_drive_first": bool(item.get("mount_drive_first", False)),
+    }
+
+
+def load_config() -> dict[str, Any]:
+    """加载应用配置，缺失字段自动用默认值补齐，并清理旧版 ComfyUI 残留字段。"""
+    cfg = dict(DEFAULT_CONFIG)
+    if CONFIG_PATH.exists():
+        try:
+            saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                for key in DEFAULT_CONFIG:
+                    if key in saved:
+                        cfg[key] = saved[key]
+        except Exception:
+            pass
+    if cfg.get("theme") not in ("dark", "light"):
+        cfg["theme"] = "light"
+    if cfg.get("close_action") not in ("ask", "tray", "exit"):
+        cfg["close_action"] = "ask"
+    auth_idx = str(cfg.get("browser_authuser") or "").strip()
+    cfg["browser_authuser"] = auth_idx if auth_idx.isdigit() else ""
+    raw_presets = cfg.get("preset_scripts")
+    if isinstance(raw_presets, list):
+        cfg["preset_scripts"] = [_normalize_preset(p) for p in raw_presets if isinstance(p, dict)]
+    else:
+        cfg["preset_scripts"] = [dict(p) for p in DEFAULT_PRESET_SCRIPTS]
+    return cfg
+
+
+def save_config(updates: dict[str, Any]) -> dict[str, Any]:
+    """合并更新并持久化保存到 config.json。"""
+    cfg = load_config()
+    for key, val in updates.items():
+        if key in DEFAULT_CONFIG:
+            cfg[key] = val
+    if cfg.get("theme") not in ("dark", "light"):
+        cfg["theme"] = "light"
+    if cfg.get("close_action") not in ("ask", "tray", "exit"):
+        cfg["close_action"] = "ask"
+    auth_idx = str(cfg.get("browser_authuser") or "").strip()
+    cfg["browser_authuser"] = auth_idx if auth_idx.isdigit() else ""
+    if isinstance(cfg.get("preset_scripts"), list):
+        cfg["preset_scripts"] = [_normalize_preset(p) for p in cfg["preset_scripts"] if isinstance(p, dict)]
+    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    return cfg
+
+
+def upsert_preset(preset: dict[str, Any]) -> list[dict[str, Any]]:
+    """新增或更新一条一键指令并保存。"""
+    cfg = load_config()
+    norm = _normalize_preset(preset)
+    if not norm["name"]:
+        raise ValueError("指令名称不能为空")
+    if not norm["command"].strip():
+        raise ValueError("指令内容不能为空")
+
+    presets: list[dict[str, Any]] = list(cfg["preset_scripts"])
+    replaced = False
+    for idx, old in enumerate(presets):
+        if old.get("id") == norm["id"]:
+            presets[idx] = norm
+            replaced = True
+            break
+    if not replaced:
+        presets.append(norm)
+    save_config({"preset_scripts": presets})
+    return presets
+
+
+def delete_preset(preset_id: str) -> list[dict[str, Any]]:
+    """删除指定 ID 的一键指令。"""
+    cfg = load_config()
+    presets = [p for p in cfg["preset_scripts"] if p.get("id") != preset_id]
+    save_config({"preset_scripts": presets})
+    return presets
+
+
+def import_presets(items: list[dict[str, Any]], mode: str = "merge") -> list[dict[str, Any]]:
+    """批量导入一键指令（merge 追加/按 id 更新，replace 全量替换）。"""
+    cleaned = [_normalize_preset(x) for x in items if isinstance(x, dict) and str(x.get("command") or "").strip()]
+    if not cleaned:
+        raise ValueError("未在导入数据中找到有效的指令条目（需包含 command 字段）")
+
+    if mode == "replace":
+        save_config({"preset_scripts": cleaned})
+        return cleaned
+
+    cfg = load_config()
+    current: list[dict[str, Any]] = list(cfg["preset_scripts"])
+    by_id = {p["id"]: i for i, p in enumerate(current)}
+    for item in cleaned:
+        if item["id"] in by_id:
+            current[by_id[item["id"]]] = item
+        else:
+            by_id[item["id"]] = len(current)
+            current.append(item)
+    save_config({"preset_scripts": current})
+    return current
+
+
+def resolve_colab_exe(cfg: dict[str, Any] | None = None) -> str | None:
+    """按配置路径、~/.local/bin、uv 工具目录及 PATH 顺序自动定位 colab.exe。"""
+    cfg = cfg or load_config()
+    custom = str(cfg.get("colab_exe") or "").strip()
+    if custom and Path(custom).is_file():
+        return custom
+
+    candidates = [
+        Path.home() / ".local" / "bin" / "colab.exe",
+        Path.home() / ".local" / "bin" / "colab",
+        Path.home() / "AppData" / "Roaming" / "uv" / "tools" / "google-colab-cli" / "Scripts" / "colab.exe",
+        Path.home() / ".local" / "share" / "uv" / "tools" / "google-colab-cli" / "Scripts" / "colab.exe",
+        Path.home() / "AppData" / "Roaming" / "Python" / "Scripts" / "colab.exe",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return str(p)
+
+    return shutil.which("colab")
+
+
+def resolve_uv_exe() -> str | None:
+    """自动定位 uv 可执行文件。"""
+    candidates = [
+        Path.home() / ".local" / "bin" / "uv.exe",
+        Path.home() / ".cargo" / "bin" / "uv.exe",
+    ]
+    for p in candidates:
+        if p.is_file():
+            return str(p)
+    return shutil.which("uv")
+
+
+def resolve_colab_uv_python() -> str | None:
+    """定位 google-colab-cli 工具隔离环境中的 Python 解释器。"""
+    candidates: list[Path] = []
+    appdata = os.environ.get("APPDATA")
+    if appdata:
+        candidates.append(Path(appdata) / "uv" / "tools" / "google-colab-cli" / "Scripts" / "python.exe")
+    local_appdata = os.environ.get("LOCALAPPDATA")
+    if local_appdata:
+        candidates.append(Path(local_appdata) / "uv" / "tools" / "google-colab-cli" / "Scripts" / "python.exe")
+
+    candidates.extend(
+        [
+            Path.home() / "AppData" / "Roaming" / "uv" / "tools" / "google-colab-cli" / "Scripts" / "python.exe",
+            Path.home() / ".local" / "share" / "uv" / "tools" / "google-colab-cli" / "Scripts" / "python.exe",
+            Path.home() / ".local" / "share" / "uv" / "tools" / "google-colab-cli" / "bin" / "python",
+        ]
+    )
+    for p in candidates:
+        if p.is_file():
+            return str(p)
+
+    uv_exe = resolve_uv_exe()
+    if uv_exe:
+        try:
+            import subprocess
+
+            p = subprocess.run(
+                [uv_exe, "tool", "dir"],
+                capture_output=True,
+                text=True,
+                timeout=8,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            tool_dir = (p.stdout or "").strip()
+            if tool_dir:
+                for sub in ("Scripts/python.exe", "bin/python"):
+                    cand = Path(tool_dir) / "google-colab-cli" / sub
+                    if cand.is_file():
+                        return str(cand)
+        except Exception:
+            pass
+    return None
+
+
+def build_subprocess_env(cfg: dict[str, Any] | None = None) -> dict[str, str]:
+    """构造子进程环境变量：强制 UTF-8 输出，并按配置注入代理同时排除本地回环。"""
+    cfg = cfg or load_config()
+    env = os.environ.copy()
+    env["PYTHONUTF8"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["NO_COLOR"] = "1"
+    env["RICH_NO_COLOR"] = "1"
+    local_bin = str(Path.home() / ".local" / "bin")
+    if local_bin.lower() not in env.get("PATH", "").lower():
+        env["PATH"] = local_bin + os.pathsep + env.get("PATH", "")
+
+    proxy = str(cfg.get("proxy_url") or "").strip()
+    if proxy:
+        env["http_proxy"] = proxy
+        env["https_proxy"] = proxy
+        env["HTTP_PROXY"] = proxy
+        env["HTTPS_PROXY"] = proxy
+        env["no_proxy"] = "localhost,127.0.0.1,::1"
+        env["NO_PROXY"] = "localhost,127.0.0.1,::1"
+    return env
