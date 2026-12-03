@@ -4,6 +4,8 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Colab Station · 桌面端 Colab 管理中控台</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="alternate icon" href="/static/favicon.ico" />
   <script>
     (function () {
       try {
@@ -14,344 +16,506 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="/static/styles.css?v=6" />
+  <link rel="stylesheet" href="/static/styles.css?v=14" />
 </head>
 <body>
+  <!-- ==================== SVG 图标库（Lucide 风格） ==================== -->
+  <svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+    <symbol id="i-server" viewBox="0 0 24 24"><rect x="2" y="2" width="20" height="8" rx="2"/><rect x="2" y="14" width="20" height="8" rx="2"/><path d="M6 6h.01M6 18h.01"/></symbol>
+    <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6"/><path d="M12 19h8"/></symbol>
+    <symbol id="i-wrench" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></symbol>
+    <symbol id="i-user" viewBox="0 0 24 24"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></symbol>
+    <symbol id="i-user-plus" viewBox="0 0 24 24"><path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M19 8v6M22 11h-6"/></symbol>
+    <symbol id="i-sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></symbol>
+    <symbol id="i-moon" viewBox="0 0 24 24"><path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9z"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/></symbol>
+    <symbol id="i-eraser" viewBox="0 0 24 24"><path d="m7 21-4.3-4.3c-1-1-1-2.5 0-3.4l9.6-9.6c1-1 2.5-1 3.4 0l5.6 5.6c1 1 1 2.5 0 3.4L13 21"/><path d="M22 21H7"/><path d="m5 11 9 9"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+    <symbol id="i-drive" viewBox="0 0 24 24"><path d="M22 12H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/><path d="M6 16h.01M10 16h.01"/></symbol>
+    <symbol id="i-plug" viewBox="0 0 24 24"><path d="M12 22v-5M9 8V2M15 8V2"/><path d="M18 8v5a4 4 0 0 1-4 4h-4a4 4 0 0 1-4-4V8z"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1.5"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="M6 3l14 9-14 9z"/></symbol>
+    <symbol id="i-file" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7z"/><path d="M14 2v5h5M16 13H8M16 17H8M10 9H8"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5M12 15V3"/></symbol>
+    <symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5M12 3v12"/></symbol>
+    <symbol id="i-save" viewBox="0 0 24 24"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><path d="M17 21v-8H7v8M7 3v5h8"/></symbol>
+    <symbol id="i-edit" viewBox="0 0 24 24"><path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></symbol>
+    <symbol id="i-check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="i-x-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6M9 9l6 6"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4M12 17h.01"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4M12 8h.01"/></symbol>
+    <symbol id="i-key" viewBox="0 0 24 24"><circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6M15.5 7.5l3 3L22 7l-3-3"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
+    <symbol id="i-arrow-up" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m16 12-4-4-4 4M12 16V8"/></symbol>
+    <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M15 2v2M15 20v2M2 15h2M2 9h2M20 15h2M20 9h2M9 2v2M9 20v2"/></symbol>
+    <symbol id="i-zap" viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></symbol>
+    <symbol id="i-coins" viewBox="0 0 24 24"><circle cx="8" cy="8" r="6"/><path d="M18.09 10.37A6 6 0 1 1 10.34 18M7 6h1v4M16.71 13.88l.7.71-2.82 2.82"/></symbol>
+    <symbol id="i-gauge" viewBox="0 0 24 24"><path d="m12 14 4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></symbol>
+    <symbol id="i-external" viewBox="0 0 24 24"><path d="M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></symbol>
+    <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 8a6 6 0 0 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
+    <symbol id="i-swap" viewBox="0 0 24 24"><path d="M8 3 4 7l4 4M4 7h16M16 21l4-4-4-4M20 17H4"/></symbol>
+    <symbol id="i-box" viewBox="0 0 24 24"><path d="M21 8 12 3 3 8v8l9 5 9-5z"/><path d="m3 8 9 5 9-5M12 13v8"/></symbol>
+    <symbol id="i-monitor" viewBox="0 0 24 24"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 21v-7M4 10V3M12 21v-9M12 8V3M20 21v-5M20 12V3M1 14h6M9 8h6M17 16h6"/></symbol>
+    <symbol id="i-rocket" viewBox="0 0 24 24"><path d="M4.5 16.5c-1.5 1.26-2 5-2 5s3.74-.5 5-2c.71-.84.7-2.13-.09-2.91a2.18 2.18 0 0 0-2.91-.09z"/><path d="m12 15-3-3a22 22 0 0 1 2-3.95A12.88 12.88 0 0 1 22 2c0 2.72-.78 7.5-6 11a22.35 22.35 0 0 1-4 2z"/><path d="M9 12H4s.55-3.03 2-4c1.62-1.08 5 0 5 0M12 15v5s3.03-.55 4-2c1.08-1.62 0-5 0-5"/></symbol>
+    <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/></symbol>
+    <symbol id="i-loader" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-6.22-8.56"/></symbol>
+    <symbol id="i-bolt-fill" viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8z"/></symbol>
+  </svg>
+
   <div class="app-shell">
     <!-- 左侧导航 -->
     <aside class="sidebar">
       <div class="brand">
-        <div class="brand-logo">⚡</div>
+        <div class="brand-logo"><svg class="ic"><use href="#i-bolt-fill"/></svg></div>
         <div>
           <div class="brand-title">Colab Station</div>
           <div class="brand-sub">原生 CLI 桌面中控台</div>
         </div>
       </div>
 
+      <div class="nav-label">工作台</div>
       <nav class="nav">
-        <button class="nav-item active" data-tab="runtimes">🖥️ 运行时与直连</button>
-        <button class="nav-item" data-tab="console">🚀 控制台与指令</button>
-        <button class="nav-item" data-tab="setup">🔧 CLI 检测与安装</button>
-        <button class="nav-item" data-tab="accounts">👤 账号与设置</button>
+        <button class="nav-item active" data-tab="runtimes" title="Alt+1">
+          <svg class="ic"><use href="#i-server"/></svg><span>运行时管理</span>
+          <span id="nav-runtime-count" class="nav-count">0</span>
+        </button>
+        <button class="nav-item" data-tab="console" title="Alt+2">
+          <svg class="ic"><use href="#i-terminal"/></svg><span>控制台与指令</span>
+        </button>
+        <button class="nav-item" data-tab="setup" title="Alt+3">
+          <svg class="ic"><use href="#i-wrench"/></svg><span>CLI 检测与安装</span>
+        </button>
+        <button class="nav-item" data-tab="accounts" title="Alt+4">
+          <svg class="ic"><use href="#i-user"/></svg><span>账号与设置</span>
+        </button>
       </nav>
 
       <div class="sidebar-footer">
         <div id="cli-pill" class="pill pill-muted">CLI 检测中...</div>
-        <button id="btn-theme-toggle" class="btn btn-secondary btn-full">☀️ 切换浅色模式</button>
-        <button id="btn-global-refresh" class="btn btn-secondary btn-full">🔄 刷新全局状态</button>
+        <div class="footer-row">
+          <button id="btn-theme-toggle" class="btn btn-secondary btn-sm" title="切换深色 / 浅色">
+            <svg class="ic"><use href="#i-moon"/></svg><span>深色</span>
+          </button>
+          <button id="btn-global-refresh" class="btn btn-secondary btn-sm" title="刷新全局状态 (F5)">
+            <svg class="ic"><use href="#i-refresh"/></svg><span>刷新</span>
+          </button>
+        </div>
+        <div class="footer-meta">
+          <span id="last-refresh-text">尚未刷新</span>
+          <span>·</span>
+          <label title="每 60 秒自动刷新运行时与用量（窗口不可见或弹窗打开时暂停）">
+            <input id="chk-auto-refresh" type="checkbox" /> 自动
+          </label>
+        </div>
       </div>
     </aside>
 
     <!-- 右侧主区 -->
     <main class="main">
-      <!-- 未安装 CLI 顶部提醒条 -->
-      <div id="missing-cli-banner" class="banner hidden">
-        <div>
-          <strong>未检测到 google-colab-cli</strong>
-          <span>需要先安装并登录 Google Colab CLI 才能管理与连接运行时。</span>
-        </div>
-        <button class="btn btn-primary" onclick="switchTab('setup')">前往一键安装 →</button>
-      </div>
-
-      <div id="toast-container" class="toast-container"></div>
-
-      <!-- ==================== TAB 1: 运行时与直连 ==================== -->
-      <section id="tab-runtimes" class="tab-panel active">
-        <div class="page-header">
-          <div>
-            <h1>运行时与直连中心</h1>
-            <p class="muted">统一对接本机 google-colab-cli 会话，支持一键浏览器附着、原生 SSH 终端、端口转发与防休眠保活。</p>
-          </div>
-          <div class="header-actions">
-            <button id="btn-open-new-modal" class="btn btn-primary">＋ 启动新运行时</button>
-            <button id="btn-unassign-all" class="btn btn-danger">🧹 幽灵实例清零</button>
-          </div>
-        </div>
-
-        <!-- 指标概览 -->
-        <div class="kpi-grid">
-          <div class="kpi-card">
-            <div class="kpi-label">当前账号</div>
-            <div id="kpi-account" class="kpi-value">--</div>
-            <div id="kpi-email" class="kpi-sub">--</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">CCU 算力余额</div>
-            <div id="kpi-balance" class="kpi-value">--</div>
-            <div class="kpi-sub">Google Colab Compute Units</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">当前每小时消耗</div>
-            <div id="kpi-rate" class="kpi-value">--</div>
-            <div id="kpi-assignments" class="kpi-sub">活跃分配数: --</div>
-          </div>
-          <div class="kpi-card">
-            <div class="kpi-label">CLI 工具状态</div>
-            <div id="kpi-cli" class="kpi-value">--</div>
-            <div id="kpi-ssh" class="kpi-sub">SSH / 终端就绪检查</div>
-          </div>
-        </div>
-
-        <!-- 运行时申请实时进度横幅 -->
-        <div id="provision-box" class="panel-card hidden" style="margin-bottom: 18px;">
-          <div class="runtime-card-top">
-            <div class="runtime-title">
-              <span id="provision-badge" class="badge badge-warn">申请中</span>
-              <span id="provision-title">正在申请运行时...</span>
+      <div class="main-inner">
+        <!-- 未安装 CLI 顶部提醒条 -->
+        <div id="missing-cli-banner" class="banner hidden">
+          <div class="banner-body">
+            <svg class="ic"><use href="#i-alert"/></svg>
+            <div>
+              <strong>未检测到 google-colab-cli</strong>
+              <span>需要先安装并登录 Google Colab CLI 才能管理与连接运行时。</span>
             </div>
-            <div class="btn-group" id="provision-actions"></div>
           </div>
-          <pre id="provision-logs" class="terminal-output" style="margin-top: 10px; max-height: 160px;"></pre>
+          <button class="btn btn-primary btn-sm" onclick="switchTab('setup')">前往一键安装 →</button>
         </div>
 
-        <!-- 运行时卡片列表 -->
-        <div class="section-title">
-          <h2>活跃运行时列表</h2>
-          <span id="runtime-count-badge" class="badge">0 台</span>
-        </div>
-        <div id="runtimes-list" class="card-list">
-          <div class="empty-state">正在加载运行时列表...</div>
-        </div>
-
-        <!-- 本地 SSH 端口转发列表 -->
-        <div class="section-title" style="margin-top: 24px;">
-          <h2>活跃本地端口转发</h2>
-        </div>
-        <div id="forwards-list" class="card-list">
-          <div class="empty-state">暂无端口转发。在运行时卡片点击「🔌 转发端口」即可将远端服务映射到本地 127.0.0.1。</div>
-        </div>
-      </section>
-
-      <!-- ==================== TAB 2: 控制台与指令 ==================== -->
-      <section id="tab-console" class="tab-panel">
-        <div class="page-header">
-          <div>
-            <h1>控制台与一键指令</h1>
-            <p class="muted">短指令具备 35 秒超时防卡死保护，长脚本支持 nohup 后台脱机启动与实时日志追踪。</p>
+        <!-- 未登录 Google 账号顶部提醒条 -->
+        <div id="missing-account-banner" class="banner hidden">
+          <div class="banner-body">
+            <svg class="ic"><use href="#i-user"/></svg>
+            <div>
+              <strong>尚未登录 Google 账号</strong>
+              <span>需要先添加并授权 Google 账号，才能启动或管理运行时、挂载云盘与执行远端指令。</span>
+            </div>
           </div>
+          <button id="btn-banner-goto-accounts" class="btn btn-primary btn-sm" onclick="handleMissingAccountAction()">前往账号授权 →</button>
         </div>
 
-        <div class="panel-card">
-          <div class="form-row">
-            <div class="form-group">
-              <label>目标会话</label>
-              <select id="console-session-select"></select>
+        <!-- ==================== TAB 1: 运行时管理 ==================== -->
+        <section id="tab-runtimes" class="tab-panel active">
+          <div class="page-header">
+            <div>
+              <h1>运行时管理</h1>
+              <p class="muted">统一管理 Colab 运行时实例，支持自定义配置创建、原生 SSH 终端、Google Drive 挂载、端口转发与防休眠保活。</p>
             </div>
-            <div class="form-group">
-              <label>执行语言</label>
-              <select id="console-lang">
-                <option value="bash">Bash 命令</option>
-                <option value="python">Python 脚本</option>
-              </select>
-            </div>
-            <div class="form-group">
-              <label>后台日志路径</label>
-              <input id="console-log-path" type="text" value="/tmp/colab_task.log" />
+            <div class="header-actions">
+              <button id="btn-unassign-all" class="btn btn-danger is-syncing" disabled title="正在同步 CLI 与运行时选项..."><svg class="ic"><use href="#i-eraser"/></svg>销毁所有实例</button>
+              <button id="btn-open-new-modal" class="btn btn-primary is-syncing" disabled title="正在同步 CLI 与运行时选项..."><svg class="ic"><use href="#i-plus"/></svg>启动新运行时</button>
             </div>
           </div>
 
-          <!-- 可自由增删改与导入导出的一键指令面板 -->
-          <div class="preset-section">
-            <div class="preset-toolbar">
-              <span class="muted"><strong>一键指令库</strong> · 点击填充到编辑器，支持自定义增删改与导入导出</span>
-              <div class="btn-group">
-                <button id="btn-preset-new" class="btn btn-xs btn-primary">＋ 新建指令</button>
-                <button id="btn-preset-import" class="btn btn-xs btn-secondary">📥 导入</button>
-                <button id="btn-preset-export" class="btn btn-xs btn-secondary">📤 导出</button>
+          <!-- 指标概览 -->
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-icon c-violet"><svg class="ic"><use href="#i-user"/></svg></div>
+              <div class="kpi-body">
+                <div class="kpi-label">当前账号</div>
+                <div id="kpi-account" class="kpi-value">--</div>
+                <div id="kpi-email" class="kpi-sub">--</div>
               </div>
             </div>
-            <div class="preset-bar" id="preset-buttons"></div>
-          </div>
-
-          <div class="form-group" style="margin-top: 12px;">
-            <div class="editor-label-row">
-              <label>命令 / 代码内容</label>
-              <button id="btn-preset-save-current" type="button" class="btn btn-xs btn-secondary">💾 将当前命令存为指令</button>
+            <div class="kpi-card">
+              <div class="kpi-icon"><svg class="ic"><use href="#i-coins"/></svg></div>
+              <div class="kpi-body">
+                <div class="kpi-label">CCU 算力余额</div>
+                <div id="kpi-balance" class="kpi-value">--</div>
+                <div id="kpi-balance-sub" class="kpi-sub">Google Colab Compute Units</div>
+              </div>
             </div>
-            <textarea id="console-code" rows="4" placeholder="输入要在远端执行的 Bash 命令或 Python 代码..."></textarea>
+            <div class="kpi-card">
+              <div class="kpi-icon c-amber"><svg class="ic"><use href="#i-gauge"/></svg></div>
+              <div class="kpi-body">
+                <div class="kpi-label">当前每小时消耗</div>
+                <div id="kpi-rate" class="kpi-value">--</div>
+                <div id="kpi-assignments" class="kpi-sub">活跃分配数: --</div>
+              </div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-icon c-green"><svg class="ic"><use href="#i-shield"/></svg></div>
+              <div class="kpi-body">
+                <div class="kpi-label">CLI 工具状态</div>
+                <div id="kpi-cli" class="kpi-value">--</div>
+                <div id="kpi-ssh" class="kpi-sub">SSH / 终端就绪检查</div>
+              </div>
+            </div>
           </div>
 
-          <div class="action-bar">
-            <button id="btn-exec-sync" class="btn btn-primary">▶ 安全执行</button>
-            <div class="spacer"></div>
-            <button id="btn-tail-log" class="btn btn-secondary">📄 拉取远端日志</button>
-            <label class="checkbox-inline">
-              <input id="chk-auto-tail" type="checkbox" />
-              每 5 秒自动刷新日志
-            </label>
+          <!-- 运行时申请实时进度横幅 -->
+          <div id="provision-box" class="panel-card provision-card hidden">
+            <div class="runtime-card-top">
+              <div class="runtime-title">
+                <span id="provision-badge" class="badge badge-warn">申请中</span>
+                <span id="provision-title">正在申请运行时...</span>
+              </div>
+              <div class="btn-group" id="provision-actions"></div>
+            </div>
+            <div id="provision-progress" class="progress is-running"><div id="provision-progress-bar" class="progress-bar"></div></div>
+            <pre id="provision-logs" class="terminal-output standalone" style="margin-top: 12px; max-height: 160px; min-height: 0;"></pre>
           </div>
 
-          <!-- 自动探测到的 Cloudflare 隧道地址 -->
-          <div id="detected-tunnel-box" class="tunnel-banner hidden">
+          <!-- 运行时卡片列表 -->
+          <div class="section-title">
+            <h2>活跃运行时</h2>
+            <span id="runtime-count-badge" class="badge">0 台</span>
+          </div>
+          <div id="runtimes-list" class="card-list">
+            <div class="skeleton"></div>
+          </div>
+
+          <!-- 本地 SSH 端口转发列表 -->
+          <div class="section-title" style="margin-top: 28px;">
+            <h2>本地端口转发</h2>
+            <span id="forward-count-badge" class="badge">0 条</span>
+          </div>
+          <div id="forwards-list" class="card-list">
+            <div class="empty-state">暂无端口转发。在运行时卡片点击「转发端口」即可将远端服务映射到本地 127.0.0.1。</div>
+          </div>
+        </section>
+
+        <!-- ==================== TAB 2: 控制台与指令 ==================== -->
+        <section id="tab-console" class="tab-panel">
+          <div class="page-header">
             <div>
-              <span class="badge badge-ok">已捕获隧道地址</span>
-              <code id="detected-tunnel-url"></code>
-            </div>
-            <div class="btn-group">
-              <button id="btn-open-detected-tunnel" class="btn btn-sm btn-secondary">🌐 浏览器打开</button>
-              <button id="btn-copy-detected-tunnel" class="btn btn-sm btn-secondary">📋 复制</button>
+              <h1>控制台与一键指令</h1>
+              <p class="muted">支持在目标运行时执行 Bash 命令或 Python 脚本（具备 35 秒超时防卡死保护），可自由管理并调用一键指令库。</p>
             </div>
           </div>
 
-          <pre id="console-output" class="terminal-output">等待执行命令或拉取日志...</pre>
-        </div>
-      </section>
-
-      <!-- ==================== TAB 3: CLI 检测与安装 ==================== -->
-      <section id="tab-setup" class="tab-panel">
-        <div class="page-header">
-          <div>
-            <h1>CLI 检测与一键安装</h1>
-            <p class="muted">本地元数据毫秒级检测 CLI、uv、OpenSSH 密钥与账号授权状态。</p>
-          </div>
-          <div class="header-actions">
-            <span id="env-elapsed-badge" class="badge">--</span>
-            <button id="btn-recheck-env" class="btn btn-secondary">🔍 重新全面检测</button>
-            <button id="btn-check-cli-update" class="btn btn-secondary">⬆ 检查新版</button>
-          </div>
-        </div>
-
-        <div id="env-checks-grid" class="env-grid"></div>
-
-        <div class="panel-card" style="margin-top: 16px;">
-          <h3>安装或升级 google-colab-cli</h3>
-          <p class="muted">优先通过 uv 独立工具环境安装，隔离无冲突，未安装 uv 时自动引导下载。</p>
-          <div class="action-bar" style="margin-top: 12px;">
-            <select id="install-method" style="width: 220px;">
-              <option value="auto">自动选择（优先 uv，失败回落 pip）</option>
-              <option value="uv">使用 uv tool 安装</option>
-              <option value="pip">使用 pip --user 安装</option>
-            </select>
-            <button id="btn-install-cli" class="btn btn-primary">⬇ 一键安装 / 升级</button>
-            <button id="btn-gen-ssh-key" class="btn btn-secondary">🔑 生成 SSH 密钥</button>
-          </div>
-          <div id="update-check-result" class="muted" style="margin-top: 8px;"></div>
-          <pre id="install-log-output" class="terminal-output" style="margin-top: 12px; min-height: 180px;">点击上方「一键安装 / 升级」后，此处将实时显示安装日志...</pre>
-        </div>
-      </section>
-
-      <!-- ==================== TAB 4: 账号与设置 ==================== -->
-      <section id="tab-accounts" class="tab-panel">
-        <div class="page-header">
-          <div>
-            <h1>账号管理与全局设置</h1>
-            <p class="muted">管理多 Google 账号配置、网络代理、界面外观与防休眠心跳参数。</p>
-          </div>
-          <div class="header-actions">
-            <button id="btn-add-account" class="btn btn-primary">＋ 添加新 Google 账号</button>
-          </div>
-        </div>
-
-        <div class="panel-card">
-          <h3>已配置 Google 账号</h3>
-          <div id="accounts-list" class="card-list" style="margin-top: 12px;"></div>
-        </div>
-
-        <div class="panel-card" style="margin-top: 16px;">
-          <h3>全局配置</h3>
-          <div class="form-grid" style="margin-top: 12px;">
-            <div class="form-group">
-              <label>自定义 colab.exe 路径，留空自动探测</label>
-              <input id="set-colab-exe" type="text" placeholder="例如 C:\Users\...\colab.exe" />
+          <div class="panel-card">
+            <div class="form-row">
+              <div class="form-group">
+                <label for="console-session-select">目标会话</label>
+                <select id="console-session-select"></select>
+              </div>
+              <div class="form-group">
+                <label for="console-lang">执行语言</label>
+                <select id="console-lang">
+                  <option value="bash">Bash 命令</option>
+                  <option value="python">Python 脚本</option>
+                </select>
+              </div>
             </div>
-            <div class="form-group">
-              <label>HTTP/HTTPS 代理地址，留空直连</label>
-              <input id="set-proxy-url" type="text" placeholder="例如 http://127.0.0.1:7890" />
+
+            <!-- 可自由增删改与导入导出的一键指令面板 -->
+            <div class="preset-section">
+              <div class="preset-toolbar">
+                <div class="preset-toolbar-title">
+                  <svg class="ic"><use href="#i-zap"/></svg>一键指令库
+                  <span class="muted">点击填充到编辑器 · 悬停可编辑 / 删除</span>
+                </div>
+                <div class="btn-group">
+                  <button id="btn-preset-new" class="btn btn-xs btn-primary"><svg class="ic"><use href="#i-plus"/></svg>新建</button>
+                  <button id="btn-preset-import" class="btn btn-xs btn-secondary"><svg class="ic"><use href="#i-download"/></svg>导入</button>
+                  <button id="btn-preset-export" class="btn btn-xs btn-secondary"><svg class="ic"><use href="#i-upload"/></svg>导出</button>
+                </div>
+              </div>
+              <div class="preset-bar" id="preset-buttons"></div>
             </div>
-            <div class="form-group">
-              <label>防休眠心跳间隔（秒，建议 600）</label>
-              <input id="set-ka-interval" type="number" min="60" max="3600" value="600" />
+
+            <div class="form-group" style="margin-top: 14px;">
+              <div class="editor-label-row">
+                <label for="console-code">命令 / 代码内容</label>
+                <button id="btn-preset-save-current" type="button" class="btn btn-xs btn-ghost"><svg class="ic"><use href="#i-save"/></svg>将当前命令存为指令</button>
+              </div>
+              <textarea id="console-code" class="code-editor" rows="5" spellcheck="false" placeholder="输入要在远端执行的 Bash 命令或 Python 代码...（Ctrl + Enter 执行）"></textarea>
             </div>
-            <div class="form-group">
-              <label>直连浏览器账号序号</label>
-              <select id="set-browser-authuser">
-                <option value="">默认不指定</option>
-                <option value="0">0</option>
-                <option value="1">1</option>
-                <option value="2">2</option>
-                <option value="3">3</option>
-                <option value="4">4</option>
+
+            <div class="action-bar">
+              <button id="btn-exec-sync" class="btn btn-primary" disabled title="正在同步登录与运行时状态..."><svg class="ic"><use href="#i-play"/></svg>安全执行 <span class="kbd">Ctrl+↵</span></button>
+            </div>
+
+            <!-- 自动探测到的 Cloudflare 隧道地址 -->
+            <div id="detected-tunnel-box" class="tunnel-banner hidden">
+              <div>
+                <span class="badge badge-ok"><svg class="ic ic-sm"><use href="#i-link"/></svg>已捕获隧道地址</span>
+                <code id="detected-tunnel-url"></code>
+              </div>
+              <div class="btn-group">
+                <button id="btn-open-detected-tunnel" class="btn btn-sm btn-secondary"><svg class="ic"><use href="#i-external"/></svg>浏览器打开</button>
+                <button id="btn-copy-detected-tunnel" class="btn btn-sm btn-secondary"><svg class="ic"><use href="#i-copy"/></svg>复制</button>
+              </div>
+            </div>
+
+            <div class="terminal">
+              <div class="terminal-head">
+                <div class="terminal-dots"><i></i><i></i><i></i></div>
+                <span id="console-term-title" class="terminal-title">output</span>
+                <span id="console-status" class="term-status">空闲</span>
+                <button id="btn-copy-output" class="btn btn-xs btn-icon" title="复制输出"><svg class="ic"><use href="#i-copy"/></svg></button>
+                <button id="btn-clear-output" class="btn btn-xs btn-icon" title="清空输出"><svg class="ic"><use href="#i-trash"/></svg></button>
+              </div>
+              <pre id="console-output" class="terminal-output">等待执行命令...</pre>
+            </div>
+          </div>
+        </section>
+
+        <!-- ==================== TAB 3: CLI 检测与安装 ==================== -->
+        <section id="tab-setup" class="tab-panel">
+          <div class="page-header">
+            <div>
+              <h1>CLI 检测与一键安装</h1>
+              <p class="muted">本地元数据毫秒级检测 CLI、uv、OpenSSH 密钥与账号授权状态。</p>
+            </div>
+            <div class="header-actions">
+              <span id="env-elapsed-badge" class="badge">--</span>
+              <button id="btn-check-cli-update" class="btn btn-secondary"><svg class="ic"><use href="#i-arrow-up"/></svg>检查新版</button>
+              <button id="btn-recheck-env" class="btn btn-secondary"><svg class="ic"><use href="#i-search"/></svg>重新全面检测</button>
+            </div>
+          </div>
+
+          <div id="env-checks-grid" class="env-grid"></div>
+
+          <div class="panel-card" style="margin-top: 16px;">
+            <div class="panel-head">
+              <div>
+                <h3><svg class="ic"><use href="#i-box"/></svg>安装或升级 google-colab-cli</h3>
+                <p class="muted">优先通过 uv 独立工具环境安装，隔离无冲突，未安装 uv 时自动引导下载。</p>
+              </div>
+            </div>
+            <div class="action-bar">
+              <select id="install-method" style="width: 260px;">
+                <option value="auto">自动选择（优先 uv，失败回落 pip）</option>
+                <option value="uv">使用 uv tool 安装</option>
+                <option value="pip">使用 pip --user 安装</option>
               </select>
+              <button id="btn-install-cli" class="btn btn-primary"><svg class="ic"><use href="#i-download"/></svg>一键安装 / 升级</button>
+              <button id="btn-gen-ssh-key" class="btn btn-secondary"><svg class="ic"><use href="#i-key"/></svg>生成 SSH 密钥</button>
             </div>
-            <div class="form-group">
-              <label>点击窗口关闭按钮时</label>
-              <select id="set-close-action">
-                <option value="ask">每次询问</option>
-                <option value="tray">最小化到系统托盘</option>
-                <option value="exit">直接退出程序</option>
-              </select>
+            <div id="update-check-result" class="muted" style="margin-top: 10px;"></div>
+            <pre id="install-log-output" class="terminal-output standalone" style="margin-top: 12px; min-height: 180px;">点击上方「一键安装 / 升级」后，此处将实时显示安装日志...</pre>
+          </div>
+        </section>
+
+        <!-- ==================== TAB 4: 账号与设置 ==================== -->
+        <section id="tab-accounts" class="tab-panel">
+          <div class="page-header">
+            <div>
+              <h1>账号管理与全局设置</h1>
+              <p class="muted">管理多 Google 账号配置、网络代理、界面外观与防休眠心跳参数。</p>
+            </div>
+            <div class="header-actions">
+              <button id="btn-add-account" class="btn btn-primary"><svg class="ic"><use href="#i-user-plus"/></svg>添加新 Google 账号</button>
             </div>
           </div>
-          <div class="action-bar" style="margin-top: 14px;">
-            <button id="btn-save-settings" class="btn btn-primary">💾 保存设置</button>
+
+          <div class="panel-card">
+            <div class="panel-head">
+              <h3><svg class="ic"><use href="#i-user"/></svg>已配置 Google 账号</h3>
+            </div>
+            <div id="accounts-list" class="card-list"></div>
           </div>
-        </div>
-      </section>
+
+          <div class="panel-card" style="margin-top: 16px;">
+            <div class="panel-head">
+              <h3><svg class="ic"><use href="#i-sliders"/></svg>全局配置</h3>
+            </div>
+            <div class="form-grid">
+              <div class="form-group">
+                <label for="set-colab-exe">colab.exe 路径</label>
+                <input id="set-colab-exe" type="text" placeholder="例如 C:\Users\...\colab.exe" />
+                <span class="form-hint">留空则自动探测</span>
+              </div>
+              <div class="form-group">
+                <label for="set-proxy-url">HTTP/HTTPS 代理地址</label>
+                <input id="set-proxy-url" type="text" placeholder="例如 http://127.0.0.1:7890" />
+                <span class="form-hint">留空则直连</span>
+              </div>
+              <div class="form-group">
+                <label for="set-ka-interval">防休眠心跳间隔（秒）</label>
+                <input id="set-ka-interval" type="number" min="60" max="3600" value="600" />
+                <span class="form-hint">建议 600，可选范围 60 – 3600</span>
+              </div>
+              <div class="form-group hidden">
+                <label for="set-browser-authuser">直连浏览器账号序号</label>
+                <select id="set-browser-authuser">
+                  <option value="">默认不指定</option>
+                  <option value="0">0</option>
+                  <option value="1">1</option>
+                  <option value="2">2</option>
+                  <option value="3">3</option>
+                  <option value="4">4</option>
+                </select>
+                <span class="form-hint">对应浏览器中 Google 多账号的 authuser 序号</span>
+              </div>
+              <div class="form-group">
+                <label for="set-close-action">点击窗口关闭按钮时</label>
+                <select id="set-close-action">
+                  <option value="ask">每次询问</option>
+                  <option value="tray">最小化到系统托盘</option>
+                  <option value="exit">直接退出程序</option>
+                </select>
+              </div>
+            </div>
+            <div class="action-bar" style="margin-top: 4px; padding-top: 14px; border-top: 1px solid var(--border);">
+              <div class="spacer"></div>
+              <button id="btn-save-settings" class="btn btn-primary"><svg class="ic"><use href="#i-save"/></svg>保存设置</button>
+            </div>
+          </div>
+        </section>
+      </div>
     </main>
   </div>
 
+  <div id="toast-container" class="toast-container"></div>
+
   <!-- 弹窗：启动新运行时 -->
   <div id="modal-new" class="modal hidden">
-    <div class="modal-card" style="width: 540px;">
-      <h3>启动新的 Colab 运行时</h3>
+    <div class="modal-card" style="width: 560px;">
+      <div class="modal-head">
+        <div>
+          <h3>启动新的 Colab 运行时</h3>
+          <p class="muted">选择硬件规格后将在后台自动申请并重试。</p>
+        </div>
+        <button class="btn btn-ghost btn-icon btn-sm modal-close" onclick="closeModals()" title="关闭 (Esc)"><svg class="ic"><use href="#i-x"/></svg></button>
+      </div>
+
+      <div class="form-group">
+        <span class="field-label">
+          硬件加速器
+          <span id="gpu-eligibility-hint" class="muted" style="font-weight: 400; font-size: 12px; margin-left: 6px;"></span>
+        </span>
+        <div id="gpu-picker" class="gpu-picker">
+          <button type="button" class="gpu-opt" data-gpu="L4"><span class="gpu-name">L4</span><span class="gpu-vram">24GB VRAM</span></button>
+          <button type="button" class="gpu-opt" data-gpu="T4"><span class="gpu-name">T4</span><span class="gpu-vram">16GB VRAM</span></button>
+          <button type="button" class="gpu-opt" data-gpu="G4"><span class="gpu-name">G4</span><span class="gpu-vram">96GB RTX PRO 6000</span></button>
+          <button type="button" class="gpu-opt" data-gpu="A100"><span class="gpu-name">A100</span><span class="gpu-vram">40GB / 80GB</span></button>
+          <button type="button" class="gpu-opt" data-gpu="H100"><span class="gpu-name">H100</span><span class="gpu-vram">80GB</span></button>
+          <button type="button" class="gpu-opt" data-gpu="CPU"><span class="gpu-name">CPU</span><span class="gpu-vram">免费 · 0 CCU/h</span></button>
+        </div>
+        <select id="new-gpu" class="hidden" aria-hidden="true" tabindex="-1">
+          <option value="L4">NVIDIA L4 · 24GB VRAM</option>
+          <option value="T4">NVIDIA T4 · 16GB VRAM</option>
+          <option value="G4">NVIDIA G4 · 96GB RTX PRO 6000</option>
+          <option value="A100">NVIDIA A100 · 40GB / 80GB</option>
+          <option value="H100">NVIDIA H100 · 80GB</option>
+          <option value="CPU">免费 CPU · 0 CCU/h</option>
+        </select>
+      </div>
+
       <div class="form-row">
         <div class="form-group">
-          <label>会话名称</label>
-          <input id="new-session-name" type="text" value="" placeholder="例如 L4-A3F9、A100-7K2M" />
+          <label for="new-runtime-type">运行时类型</label>
+          <select id="new-runtime-type">
+            <option value="python3">Python 3</option>
+            <option value="ir">R</option>
+            <option value="julia">Julia</option>
+          </select>
         </div>
         <div class="form-group">
-          <label>硬件加速器</label>
-          <select id="new-gpu">
-            <option value="L4">NVIDIA L4 · 24GB VRAM</option>
-            <option value="T4">NVIDIA T4 · 16GB VRAM</option>
-            <option value="G4">NVIDIA G4 · 96GB RTX PRO 6000</option>
-            <option value="A100">NVIDIA A100 · 40GB / 80GB</option>
-            <option value="H100">NVIDIA H100 · 80GB</option>
-            <option value="CPU">免费 CPU · 0 CCU/h</option>
+          <label for="new-runtime-version">运行时版本</label>
+          <select id="new-runtime-version">
+            <option value="">最新（推荐）</option>
+            <option value="2026.10">2026.10</option>
+            <option value="2026.07">2026.07</option>
+            <option value="2026.04">2026.04</option>
+            <option value="2026.01">2026.01</option>
           </select>
         </div>
       </div>
 
+      <div class="form-group">
+        <label for="new-session-name">会话名称</label>
+        <input id="new-session-name" type="text" value="" placeholder="例如 L4-A3F9、A100-7K2M" />
+      </div>
+
       <div class="form-row">
         <div class="form-group">
-          <label>最大重试次数</label>
+          <label for="new-max-retries">最大重试次数</label>
           <input id="new-max-retries" type="number" min="1" max="999" value="3" />
         </div>
         <div class="form-group">
-          <label>重试间隔（秒）</label>
+          <label for="new-retry-delay">重试间隔（秒）</label>
           <input id="new-retry-delay" type="number" min="1" max="600" value="5" />
         </div>
       </div>
 
       <div class="form-group">
-        <label>分配到非目标运行时时的动作</label>
+        <label for="new-mismatch-action">分配到非目标运行时时的动作</label>
         <select id="new-mismatch-action">
           <option value="release_and_retry">自动释放并重新创建</option>
           <option value="accept">按照创建成功处理</option>
         </select>
       </div>
 
-      <div id="new-a100-only-group" class="hidden" style="margin-top: 6px;">
-        <label class="checkbox-inline">
-          <input id="new-avoid-a100-40g" type="checkbox" />
-          不要40G显存版本
+      <div class="option-list">
+        <div id="new-a100-only-group" class="hidden">
+          <label class="checkbox-inline">
+            <input id="new-avoid-a100-40g" type="checkbox" />
+            不要40G显存版本
+          </label>
+        </div>
+        <label id="new-high-mem-label" class="checkbox-inline">
+          <input id="new-high-mem" type="checkbox" />
+          <span>申请高内存机型</span>
+          <span id="new-high-mem-hint" class="muted" style="font-size: 12px;"></span>
         </label>
-      </div>
-
-      <label class="checkbox-inline" style="margin-top: 6px;">
-        <input id="new-high-mem" type="checkbox" />
-        申请高内存机型
-      </label>
-
-      <div class="action-bar" style="margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border);">
-        <button type="button" id="btn-toggle-notify" class="btn btn-accent btn-sm" data-enabled="true">
-          🔔 创建成功后提醒我：已开启
-        </button>
+        <label class="checkbox-inline">
+          <input id="new-auto-mount-drive" type="checkbox" />
+          创建成功后自动挂载云盘
+        </label>
+        <label class="checkbox-inline">
+          <input id="new-notify-on-success" type="checkbox" checked />
+          创建成功后提醒我
+        </label>
       </div>
 
       <div class="modal-actions">
         <button class="btn btn-secondary" onclick="closeModals()">取消</button>
-        <button id="btn-confirm-new" class="btn btn-primary">确认分配并启动</button>
+        <button id="btn-confirm-new" class="btn btn-primary"><svg class="ic"><use href="#i-rocket"/></svg>确认分配并启动</button>
       </div>
     </div>
   </div>
@@ -359,91 +523,171 @@
   <!-- 弹窗：转发端口 -->
   <div id="modal-forward" class="modal hidden">
     <div class="modal-card">
-      <h3>建立原生 SSH 本地端口转发</h3>
-      <p class="muted">将远端运行时端口加密映射到本地 127.0.0.1。</p>
+      <div class="modal-head">
+        <div>
+          <h3>建立原生 SSH 本地端口转发</h3>
+          <p class="muted">将远端运行时端口加密映射到本地 127.0.0.1。</p>
+        </div>
+        <button class="btn btn-ghost btn-icon btn-sm modal-close" onclick="closeModals()" title="关闭 (Esc)"><svg class="ic"><use href="#i-x"/></svg></button>
+      </div>
       <div class="form-group">
-        <label>目标会话</label>
+        <label for="fw-session-name">目标会话</label>
         <input id="fw-session-name" type="text" readonly />
+      </div>
+      <span class="field-label">常用端口</span>
+      <div class="quick-ports" style="margin-top: 6px;">
+        <button type="button" class="btn btn-xs btn-secondary" data-port="8188">8188</button>
+        <button type="button" class="btn btn-xs btn-secondary" data-port="7860">7860 · Gradio</button>
+        <button type="button" class="btn btn-xs btn-secondary" data-port="8888">8888 · Jupyter</button>
+        <button type="button" class="btn btn-xs btn-secondary" data-port="8000">8000</button>
+        <button type="button" class="btn btn-xs btn-secondary" data-port="6006">6006 · TensorBoard</button>
       </div>
       <div class="form-row">
         <div class="form-group">
-          <label>远端端口</label>
+          <label for="fw-remote-port">远端端口</label>
           <input id="fw-remote-port" type="number" value="8188" />
         </div>
         <div class="form-group">
-          <label>本机端口</label>
+          <label for="fw-local-port">本机端口</label>
           <input id="fw-local-port" type="number" value="18188" />
         </div>
       </div>
       <div class="modal-actions">
         <button class="btn btn-secondary" onclick="closeModals()">取消</button>
-        <button id="btn-confirm-forward" class="btn btn-primary">开启端口转发</button>
+        <button id="btn-confirm-forward" class="btn btn-primary"><svg class="ic"><use href="#i-plug"/></svg>开启端口转发</button>
       </div>
     </div>
   </div>
 
   <!-- 弹窗：新建 / 编辑一键指令 -->
   <div id="modal-preset" class="modal hidden">
-    <div class="modal-card" style="width: 560px;">
-      <h3 id="preset-modal-title">新建一键指令</h3>
+    <div class="modal-card" style="width: 580px;">
+      <div class="modal-head">
+        <h3 id="preset-modal-title">新建一键指令</h3>
+        <button class="btn btn-ghost btn-icon btn-sm modal-close" onclick="closeModals()" title="关闭 (Esc)"><svg class="ic"><use href="#i-x"/></svg></button>
+      </div>
       <input id="preset-edit-id" type="hidden" />
       <div class="form-row">
         <div class="form-group">
-          <label>指令名称</label>
+          <label for="preset-edit-name">指令名称</label>
           <input id="preset-edit-name" type="text" placeholder="例如：L4 一键冷启动" />
         </div>
         <div class="form-group">
-          <label>执行语言</label>
+          <label for="preset-edit-lang">执行语言</label>
           <select id="preset-edit-lang">
             <option value="bash">Bash 命令</option>
             <option value="python">Python 脚本</option>
           </select>
         </div>
       </div>
-      <div class="form-row">
-        <div class="form-group">
-          <label>说明备注</label>
-          <input id="preset-edit-desc" type="text" placeholder="悬停提示说明" />
-        </div>
-        <div class="form-group">
-          <label>日志路径</label>
-          <input id="preset-edit-log" type="text" value="/tmp/colab_task.log" />
-        </div>
+      <div class="form-group">
+        <label for="preset-edit-desc">说明备注</label>
+        <input id="preset-edit-desc" type="text" placeholder="悬停提示说明" />
       </div>
       <div class="form-group">
-        <label>命令 / 代码内容</label>
-        <textarea id="preset-edit-cmd" rows="5" placeholder="输入 Bash 或 Python 指令..."></textarea>
+        <label for="preset-edit-cmd">命令 / 代码内容</label>
+        <textarea id="preset-edit-cmd" class="code-editor" rows="6" spellcheck="false" placeholder="输入 Bash 或 Python 指令..."></textarea>
       </div>
       <div class="modal-actions">
         <button class="btn btn-secondary" onclick="closeModals()">取消</button>
-        <button id="btn-preset-save-modal" class="btn btn-primary">保存指令</button>
+        <button id="btn-preset-save-modal" class="btn btn-primary"><svg class="ic"><use href="#i-save"/></svg>保存指令</button>
       </div>
     </div>
   </div>
 
   <!-- 弹窗：导入一键指令 JSON -->
   <div id="modal-preset-import" class="modal hidden">
-    <div class="modal-card" style="width: 560px;">
-      <h3>导入一键指令 JSON</h3>
-      <p class="muted">支持从本地选择 JSON 文件或直接粘贴（格式为包含 <code>name</code>、<code>command</code> 的对象数组）。</p>
-      <div class="action-bar" style="margin: 10px 0;">
+    <div class="modal-card" style="width: 580px;">
+      <div class="modal-head">
+        <div>
+          <h3>导入一键指令 JSON</h3>
+          <p class="muted">支持从本地选择 JSON 文件或直接粘贴（格式为包含 <code>name</code>、<code>command</code> 的对象数组）。</p>
+        </div>
+        <button class="btn btn-ghost btn-icon btn-sm modal-close" onclick="closeModals()" title="关闭 (Esc)"><svg class="ic"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="action-bar" style="margin-bottom: 12px;">
         <input id="preset-import-file" type="file" accept=".json" />
-        <select id="preset-import-mode" style="width: 180px;">
+        <div class="spacer"></div>
+        <select id="preset-import-mode" style="width: 190px;">
           <option value="merge">合并追加到现有指令</option>
           <option value="replace">替换全部现有指令</option>
         </select>
       </div>
       <div class="form-group">
-        <label>JSON 内容预览 / 粘贴区</label>
-        <textarea id="preset-import-text" rows="7" placeholder='[{"name": "环境检查", "language": "bash", "command": "nvidia-smi"}]'></textarea>
+        <label for="preset-import-text">JSON 内容预览 / 粘贴区</label>
+        <textarea id="preset-import-text" class="code-editor" rows="8" spellcheck="false" placeholder='[{"name": "环境检查", "language": "bash", "command": "nvidia-smi"}]'></textarea>
       </div>
       <div class="modal-actions">
         <button class="btn btn-secondary" onclick="closeModals()">取消</button>
-        <button id="btn-preset-confirm-import" class="btn btn-primary">确认导入</button>
+        <button id="btn-preset-confirm-import" class="btn btn-primary"><svg class="ic"><use href="#i-download"/></svg>确认导入</button>
       </div>
     </div>
   </div>
 
-  <script src="/static/app.js?v=6"></script>
+  <!-- 弹窗：通用确认（替代原生 confirm） -->
+  <div id="modal-confirm" class="modal hidden" data-stack="true">
+    <div class="modal-card" style="width: 440px;">
+      <div class="confirm-body">
+        <div id="confirm-icon" class="confirm-icon"><svg class="ic"><use href="#i-alert"/></svg></div>
+        <div class="confirm-text">
+          <h3 id="confirm-title">确认操作</h3>
+          <p id="confirm-message"></p>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button id="confirm-cancel" class="btn btn-secondary">取消</button>
+        <button id="confirm-ok" class="btn btn-primary">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：通用输入（替代原生 prompt） -->
+  <div id="modal-prompt" class="modal hidden" data-stack="true">
+    <div class="modal-card" style="width: 440px;">
+      <div class="modal-head">
+        <h3 id="prompt-title">请输入</h3>
+      </div>
+      <div class="form-group">
+        <label id="prompt-label" for="prompt-input"></label>
+        <input id="prompt-input" type="text" />
+      </div>
+      <div class="modal-actions">
+        <button id="prompt-cancel" class="btn btn-secondary">取消</button>
+        <button id="prompt-ok" class="btn btn-primary">确定</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 弹窗：关闭应用确认（应用内弹窗） -->
+  <div id="modal-close-confirm" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="close-modal-title">
+    <div class="modal-card" style="width: 440px;">
+      <div class="modal-head">
+        <div style="display: flex; align-items: center; gap: 11px;">
+          <div class="brand-logo" style="width: 34px; height: 34px; border-radius: 10px; flex-shrink: 0;">
+            <svg class="ic" style="width: 18px; height: 18px;"><use href="#i-bolt-fill"/></svg>
+          </div>
+          <div>
+            <h3 id="close-modal-title">关闭 Colab Station</h3>
+            <p class="muted">请选择关闭窗口后的运行方式</p>
+          </div>
+        </div>
+        <button class="btn btn-ghost btn-icon btn-sm modal-close" onclick="closeModals()" title="取消 (Esc)"><svg class="ic"><use href="#i-x"/></svg></button>
+      </div>
+      <p class="muted" style="font-size: 13px; line-height: 1.65;">
+        选择最小化到托盘后，后台防休眠心跳与本地端口转发会继续运行，可随时从右下角托盘图标恢复主窗口。
+      </p>
+      <label class="checkbox-inline" style="margin-top: 12px;">
+        <input id="close-remember-choice" type="checkbox" />
+        记住我的选择，下次不再询问
+      </label>
+      <div class="modal-actions" style="margin-top: 18px;">
+        <button type="button" class="btn btn-secondary" onclick="closeModals()">取消</button>
+        <button type="button" id="btn-close-exit" class="btn btn-danger">直接退出</button>
+        <button type="button" id="btn-close-tray" class="btn btn-primary">最小化到托盘</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>

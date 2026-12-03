@@ -5,11 +5,21 @@ let globalState = {
   settings: null,
   presets: [],
   installPollTimer: null,
-  tailPollTimer: null,
   provisionPollTimer: null,
+  autoRefreshTimer: null,
+  refreshing: null,
+  initialReady: false,
+  didAutoRouteUnauth: false,
+  lastRefreshAt: null,
   detectedTunnelUrl: null,
   probingDrive: new Set(),
 };
+
+const AUTO_REFRESH_MS = 60000;
+const LS_AUTO_REFRESH = "colab_station_auto_refresh";
+const LS_LAST_TAB = "colab_station_last_tab";
+
+/* ==================== 基础工具 ==================== */
 
 async function api(path, method = "GET", body = null) {
   const opts = { method, headers: {} };
@@ -39,21 +49,103 @@ async function api(path, method = "GET", body = null) {
   return data.data;
 }
 
-function toast(msg, type = "ok") {
-  const container = document.getElementById("toast-container");
-  const el = document.createElement("div");
-  el.className = `toast ${type === "err" ? "toast-err" : "toast-ok"}`;
-  el.textContent = msg;
-  container.appendChild(el);
-  setTimeout(() => el.remove(), 4200);
-}
-
 function escapeHtml(str) {
   return String(str ?? "")
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
+}
+
+/** 生成可安全嵌入 HTML 属性内联事件的 JS 字符串字面量 */
+function jsArg(value) {
+  return escapeHtml(JSON.stringify(String(value ?? "")));
+}
+
+/** 生成 SVG 图标（引用 index.html 中的 symbol） */
+function icon(name, cls = "") {
+  return `<svg class="ic ${cls}"><use href="#i-${name}"/></svg>`;
+}
+
+function emptyState(iconName, title, desc = "", actionHtml = "") {
+  return `
+    <div class="empty-state">
+      <div class="empty-icon">${icon(iconName)}</div>
+      ${title ? `<strong>${title}</strong>` : ""}
+      ${desc ? `<div>${desc}</div>` : ""}
+      ${actionHtml}
+    </div>`;
+}
+
+const TOAST_ICONS = { ok: "check-circle", err: "x-circle", warn: "alert", info: "info" };
+
+function toast(msg, type = "ok") {
+  const container = document.getElementById("toast-container");
+  const kind = TOAST_ICONS[type] ? type : "ok";
+  const dur = kind === "err" ? 6500 : 4200;
+  while (container.children.length >= 5) container.firstElementChild.remove();
+
+  const el = document.createElement("div");
+  el.className = `toast toast-${kind}`;
+  el.style.setProperty("--dur", `${dur}ms`);
+  el.innerHTML = `${icon(TOAST_ICONS[kind])}<div class="toast-msg"></div><button class="toast-close" title="关闭">${icon("x", "ic-sm")}</button>`;
+  el.querySelector(".toast-msg").textContent = msg;
+
+  const dismiss = () => {
+    if (el.classList.contains("leaving")) return;
+    el.classList.add("leaving");
+    setTimeout(() => el.remove(), 200);
+  };
+  el.querySelector(".toast-close").addEventListener("click", dismiss);
+  container.appendChild(el);
+  setTimeout(dismiss, dur);
+}
+
+/** 将按钮切换为加载态（首个图标替换为旋转 loader） */
+function setBusy(btn, busy) {
+  if (!btn) return;
+  if (busy) {
+    if (btn.dataset.busy === "1") return;
+    btn.dataset.busy = "1";
+    btn.dataset.html = btn.innerHTML;
+    btn.disabled = true;
+    const svg = btn.querySelector("svg.ic");
+    if (svg) svg.outerHTML = icon("loader", "spin");
+    else btn.insertAdjacentHTML("afterbegin", icon("loader", "spin"));
+  } else {
+    if (btn.dataset.busy !== "1") return;
+    btn.innerHTML = btn.dataset.html || btn.innerHTML;
+    btn.disabled = false;
+    delete btn.dataset.busy;
+    delete btn.dataset.html;
+  }
+}
+
+async function withBusy(btn, fn) {
+  if (btn && btn.dataset.busy === "1") return undefined;
+  setBusy(btn, true);
+  try {
+    return await fn();
+  } finally {
+    setBusy(btn, false);
+  }
+}
+
+function syncMissingAccountBannerAction(activeTab) {
+  const btn = document.getElementById("btn-banner-goto-accounts");
+  if (!btn) return;
+  const tab = activeTab || document.querySelector(".nav-item.active")?.dataset.tab || "runtimes";
+  btn.textContent = tab === "accounts" ? "+ 添加 Google 账号" : "前往账号授权 →";
+}
+
+function handleMissingAccountAction() {
+  const activeTab = document.querySelector(".nav-item.active")?.dataset.tab;
+  if (activeTab === "accounts") {
+    document.getElementById("btn-add-account")?.click();
+    return;
+  }
+  switchTab("accounts");
 }
 
 function switchTab(tabName) {
@@ -63,16 +155,90 @@ function switchTab(tabName) {
   document.querySelectorAll(".tab-panel").forEach((p) => {
     p.classList.toggle("active", p.id === `tab-${tabName}`);
   });
+  syncMissingAccountBannerAction(tabName);
+  try {
+    localStorage.setItem(LS_LAST_TAB, tabName);
+  } catch {}
+  const main = document.querySelector(".main");
+  if (main) main.scrollTop = 0;
+}
+
+/* ==================== 弹窗 ==================== */
+
+let confirmResolver = null;
+let promptResolver = null;
+
+function anyModalOpen() {
+  return Boolean(document.querySelector(".modal:not(.hidden)"));
+}
+
+function openModal(id) {
+  const modal = document.getElementById(id);
+  if (!modal) return;
+  modal.classList.remove("hidden");
+  setTimeout(() => {
+    const first = modal.querySelector(
+      "input:not([type=hidden]):not([readonly]):not([type=checkbox]):not([type=file]), textarea"
+    );
+    if (first) first.focus();
+  }, 30);
 }
 
 function closeModals() {
+  if (typeof closeActiveCustomSelect === "function") closeActiveCustomSelect();
   document.querySelectorAll(".modal").forEach((m) => m.classList.add("hidden"));
+  if (confirmResolver) confirmResolver(false);
+  if (promptResolver) promptResolver(null);
+}
+
+/** 替代原生 confirm()，返回 Promise<boolean> */
+function confirmDialog({ title = "确认操作", message = "", okText = "确定", danger = false } = {}) {
+  return new Promise((resolve) => {
+    if (confirmResolver) confirmResolver(false);
+    const modal = document.getElementById("modal-confirm");
+    document.getElementById("confirm-title").textContent = title;
+    document.getElementById("confirm-message").textContent = message;
+    const okBtn = document.getElementById("confirm-ok");
+    okBtn.textContent = okText;
+    okBtn.className = `btn ${danger ? "btn-danger-solid" : "btn-primary"}`;
+    const iconBox = document.getElementById("confirm-icon");
+    iconBox.className = `confirm-icon ${danger ? "is-danger" : ""}`;
+    iconBox.innerHTML = icon(danger ? "alert" : "info");
+    modal.classList.remove("hidden");
+    setTimeout(() => (danger ? document.getElementById("confirm-cancel") : okBtn).focus(), 30);
+    confirmResolver = (val) => {
+      confirmResolver = null;
+      modal.classList.add("hidden");
+      resolve(val);
+    };
+  });
+}
+
+/** 替代原生 prompt()，返回 Promise<string|null> */
+function promptDialog({ title = "请输入", label = "", placeholder = "", value = "", okText = "确定" } = {}) {
+  return new Promise((resolve) => {
+    if (promptResolver) promptResolver(null);
+    const modal = document.getElementById("modal-prompt");
+    const input = document.getElementById("prompt-input");
+    document.getElementById("prompt-title").textContent = title;
+    document.getElementById("prompt-label").textContent = label;
+    document.getElementById("prompt-ok").textContent = okText;
+    input.placeholder = placeholder;
+    input.value = value;
+    modal.classList.remove("hidden");
+    setTimeout(() => input.focus(), 30);
+    promptResolver = (val) => {
+      promptResolver = null;
+      modal.classList.add("hidden");
+      resolve(val);
+    };
+  });
 }
 
 async function copyText(text) {
   try {
     await navigator.clipboard.writeText(text);
-    toast("已复制到剪贴板");
+    toast("已复制到剪贴板", "info");
   } catch {
     const ta = document.createElement("textarea");
     ta.value = text;
@@ -80,7 +246,7 @@ async function copyText(text) {
     ta.select();
     document.execCommand("copy");
     ta.remove();
-    toast("已复制到剪贴板");
+    toast("已复制到剪贴板", "info");
   }
 }
 
@@ -94,7 +260,8 @@ function applyTheme(theme) {
   } catch {}
   const btn = document.getElementById("btn-theme-toggle");
   if (btn) {
-    btn.textContent = mode === "light" ? "🌙 切换深色模式" : "☀️ 切换浅色模式";
+    btn.innerHTML = mode === "light" ? `${icon("moon")}<span>深色</span>` : `${icon("sun")}<span>浅色</span>`;
+    btn.title = mode === "light" ? "切换深色模式" : "切换浅色模式";
   }
 }
 
@@ -109,18 +276,122 @@ async function toggleTheme() {
 
 /* ==================== 全局刷新与渲染 ==================== */
 
-async function refreshOverview(showToast = false, forceEnv = false) {
-  try {
-    const q = forceEnv ? "?force=true" : "";
-    const data = await api(`/api/overview${q}`);
-    globalState.overview = data;
-    renderOverview(data);
-    renderEnvChecks(data.env);
-    renderAccounts(data.accounts || []);
-    if (showToast) toast("全局状态已刷新");
-  } catch (err) {
-    toast(`刷新失败: ${err.message}`, "err");
+function updateLastRefreshText() {
+  const el = document.getElementById("last-refresh-text");
+  if (!el) return;
+  if (!globalState.lastRefreshAt) {
+    el.textContent = "尚未刷新";
+    return;
   }
+  const t = globalState.lastRefreshAt;
+  el.textContent = `更新于 ${t.toLocaleTimeString("zh-CN", { hour12: false })}`;
+}
+
+function getAuthLockReason() {
+  if (!globalState.overview) return "";
+  if (!globalState.overview.env?.colab_installed) return "请先安装 google-colab-cli";
+  if (!(globalState.overview.accounts || []).length) return "请先登录 Google 账号";
+  return "";
+}
+
+function applyAuthLockState() {
+  if (!globalState.overview) return;
+  const reason = getAuthLockReason();
+  ["btn-unassign-all", "btn-open-new-modal", "btn-exec-sync"].forEach((id) => {
+    const btn = document.getElementById(id);
+    if (!btn || btn.classList.contains("is-syncing") || btn.dataset.busy === "1") return;
+    btn.disabled = Boolean(reason);
+    if (reason) {
+      btn.title = reason;
+    } else if (btn.title === "请先安装 google-colab-cli" || btn.title === "请先登录 Google 账号" || btn.title === "正在同步登录与运行时状态...") {
+      btn.removeAttribute("title");
+    }
+  });
+}
+
+function setHeaderActionsSyncing(syncing) {
+  ["btn-unassign-all", "btn-open-new-modal"].forEach((id) => {
+    const btn = document.getElementById(id);
+    if (!btn) return;
+    if (syncing) {
+      btn.classList.add("is-syncing");
+      btn.setAttribute("aria-busy", "true");
+      btn.title = "正在同步 CLI 与运行时选项...";
+      setBusy(btn, true);
+    } else {
+      btn.classList.remove("is-syncing");
+      btn.removeAttribute("aria-busy");
+      btn.removeAttribute("title");
+      setBusy(btn, false);
+    }
+  });
+  if (!syncing) {
+    applyAuthLockState();
+  }
+}
+
+async function refreshOverview(showToast = false, forceEnv = false) {
+  if (globalState.refreshing) return globalState.refreshing;
+  const btn = document.getElementById("btn-global-refresh");
+  const lockHeader = !globalState.initialReady || forceEnv;
+  setBusy(btn, true);
+  if (lockHeader) setHeaderActionsSyncing(true);
+  globalState.refreshing = (async () => {
+    try {
+      const q = forceEnv ? "?force=true" : "";
+      const data = await api(`/api/overview${q}`);
+      globalState.overview = data;
+      globalState.lastRefreshAt = new Date();
+      updateLastRefreshText();
+      renderOverview(data);
+      renderEnvChecks(data.env || {});
+      renderAccounts(data.accounts || []);
+      globalState.initialReady = true;
+      if (showToast) toast("全局状态已刷新");
+    } catch (err) {
+      toast(`刷新失败: ${err.message}`, "err");
+    } finally {
+      setBusy(btn, false);
+      if (lockHeader) setHeaderActionsSyncing(false);
+      globalState.refreshing = null;
+    }
+  })();
+  return globalState.refreshing;
+}
+
+function setupAutoRefresh(enabled) {
+  if (globalState.autoRefreshTimer) {
+    clearInterval(globalState.autoRefreshTimer);
+    globalState.autoRefreshTimer = null;
+  }
+  try {
+    localStorage.setItem(LS_AUTO_REFRESH, enabled ? "1" : "0");
+  } catch {}
+  if (!enabled) return;
+  globalState.autoRefreshTimer = setInterval(() => {
+    if (document.hidden || anyModalOpen() || globalState.refreshing) return;
+    refreshOverview(false, false);
+  }, AUTO_REFRESH_MS);
+}
+
+function gpuInfo(hardware) {
+  const h = String(hardware || "").toUpperCase();
+  if (h.includes("H100")) return { cls: "g-h100", short: "H100" };
+  if (h.includes("A100")) return { cls: "g-a100", short: "A100" };
+  if (h.includes("G4") || h.includes("RTX")) return { cls: "g-g4", short: "G4" };
+  if (h.includes("L4")) return { cls: "g-l4", short: "L4" };
+  if (h.includes("T4")) return { cls: "g-t4", short: "T4" };
+  if (h.includes("TPU")) return { cls: "g-a100", short: "TPU" };
+  if (!h || h.includes("CPU") || h.includes("NONE")) return { cls: "g-cpu", short: "CPU" };
+  return { cls: "", short: h.slice(0, 4) };
+}
+
+function statusClass(status) {
+  const s = String(status || "").toUpperCase();
+  if (["ONLINE", "RUNNING", "READY", "CONNECTED"].some((k) => s.includes(k))) return "is-ok";
+  if (["PEND", "START", "CREAT", "ALLOC", "BOOT"].some((k) => s.includes(k))) return "is-warn";
+  if (["ERR", "FAIL", "DEAD", "OFFLINE", "STOP"].some((k) => s.includes(k))) return "is-err";
+  return "";
 }
 
 function renderOverview(data) {
@@ -131,26 +402,46 @@ function renderOverview(data) {
   const forwards = data.forwards || [];
 
   const pill = document.getElementById("cli-pill");
-  const banner = document.getElementById("missing-cli-banner");
+  const cliBanner = document.getElementById("missing-cli-banner");
+  const accBanner = document.getElementById("missing-account-banner");
   if (env.colab_installed) {
     pill.textContent = `colab v${env.colab_version || "?"} 已就绪`;
     pill.className = "pill pill-ok";
-    banner.classList.add("hidden");
+    cliBanner.classList.add("hidden");
   } else {
     pill.textContent = "未安装 colab CLI";
     pill.className = "pill pill-err";
-    banner.classList.remove("hidden");
+    cliBanner.classList.remove("hidden");
+  }
+  if (accBanner) {
+    if (env.colab_installed && !accounts.length) {
+      accBanner.classList.remove("hidden");
+      syncMissingAccountBannerAction();
+    } else {
+      accBanner.classList.add("hidden");
+    }
   }
 
   const activeAcc = accounts.find((a) => a.active) || accounts[0];
   document.getElementById("kpi-account").textContent = activeAcc ? activeAcc.name : "未登录";
-  document.getElementById("kpi-email").textContent = activeAcc ? activeAcc.email : "请前往环境向导登录";
+  document.getElementById("kpi-email").textContent = activeAcc ? activeAcc.email : "请前往「账号与设置」登录";
   document.getElementById("kpi-balance").textContent =
     usage.balance_cu != null ? `${usage.balance_cu.toFixed(2)} CU` : "--";
+  const balSub = document.getElementById("kpi-balance-sub");
+  if (balSub) {
+    if (usage.balance_cu != null && usage.usage_rate_hr > 0) {
+      const hrs = usage.balance_cu / usage.usage_rate_hr;
+      balSub.textContent = `按当前速率约可用 ${hrs >= 100 ? Math.round(hrs) : hrs.toFixed(1)} 小时`;
+    } else {
+      balSub.textContent = "Google Colab Compute Units";
+    }
+  }
   document.getElementById("kpi-rate").textContent =
     usage.usage_rate_hr != null ? `${usage.usage_rate_hr.toFixed(2)} /hr` : "--";
-  document.getElementById("kpi-assignments").textContent =
-    `活跃分配数: ${usage.active_assignments ?? "--"}`;
+  document.getElementById("kpi-assignments").textContent = `活跃分配数: ${usage.active_assignments ?? "--"}`;
+  if (typeof window.renderHardwareOptionsFromOverview === "function") {
+    window.renderHardwareOptionsFromOverview();
+  }
   document.getElementById("kpi-cli").textContent = env.colab_installed ? `v${env.colab_version}` : "未安装";
   document.getElementById("kpi-ssh").textContent =
     `SSH: ${env.ssh_installed ? "已就绪" : "缺失"} · 密钥: ${env.ssh_key_exists ? "正常" : "缺失"}`;
@@ -163,47 +454,61 @@ function renderOverview(data) {
   }
 
   document.getElementById("runtime-count-badge").textContent = `${runtimes.length} 台`;
+  const navCount = document.getElementById("nav-runtime-count");
+  if (navCount) navCount.textContent = String(runtimes.length);
+
   const listEl = document.getElementById("runtimes-list");
   if (!runtimes.length) {
-    listEl.innerHTML = `<div class="empty-state">当前没有运行中的 Colab 实例，点击右上角「＋ 启动新运行时」即可创建。</div>`;
+    if (!env.colab_installed) {
+      listEl.innerHTML = emptyState(
+        "wrench",
+        "尚未安装 google-colab-cli",
+        "请先前往「CLI 检测与安装」完成环境配置后再管理或启动运行时。",
+        `<button class="btn btn-primary btn-sm" onclick="switchTab('setup')">${icon("wrench")}前往一键安装</button>`
+      );
+    } else if (!accounts.length) {
+      listEl.innerHTML = emptyState(
+        "user",
+        "请先登录 Google 账号",
+        "添加并授权 Google 账号后，即可启动运行时实例、连接 SSH 终端、挂载云盘与端口转发。",
+        `<button class="btn btn-primary btn-sm" onclick="switchTab('accounts')">${icon("user-plus")}前往账号授权</button>`
+      );
+    } else {
+      listEl.innerHTML = emptyState(
+        "server",
+        "当前没有运行中的 Colab 实例",
+        "申请一台 GPU / CPU 运行时后，即可在此一键连接 SSH 终端、控制台、云盘挂载与端口转发。",
+        `<button class="btn btn-primary btn-sm" onclick="document.getElementById('btn-open-new-modal').click()">${icon("plus")}启动新运行时</button>`
+      );
+    }
   } else {
     listEl.innerHTML = runtimes.map((rt) => renderRuntimeCard(rt)).join("");
     probeMissingDriveStatus(runtimes);
   }
 
+  const fwBadge = document.getElementById("forward-count-badge");
+  if (fwBadge) fwBadge.textContent = `${forwards.length} 条`;
   const fwEl = document.getElementById("forwards-list");
   if (!forwards.length) {
-    fwEl.innerHTML = `<div class="empty-state">暂无端口转发。在运行时卡片点击「🔌 转发端口」即可将远端服务映射到本地 127.0.0.1。</div>`;
+    fwEl.innerHTML = emptyState(
+      "plug",
+      "",
+      "暂无端口转发。在运行时卡片点击「转发端口」即可将远端服务映射到本地 127.0.0.1。"
+    );
   } else {
-    fwEl.innerHTML = forwards
-      .map(
-        (fw) => `
-      <div class="runtime-card">
-        <div class="runtime-card-top">
-          <div class="runtime-title">
-            <span class="badge ${fw.listening ? "badge-ok" : fw.alive ? "badge-warn" : "badge-err"}">
-              ${fw.listening ? "监听中" : fw.alive ? "连接中" : "已断开"}
-            </span>
-            <span>${escapeHtml(fw.session_name)}: ${fw.local_url} → 远端 :${fw.remote_port}</span>
-          </div>
-          <div class="btn-group">
-            <button class="btn btn-sm btn-secondary" onclick="openForwardUrl(${fw.local_port})">🌐 打开</button>
-            <button class="btn btn-sm btn-secondary" onclick="copyText('${fw.local_url}')">📋 复制</button>
-            <button class="btn btn-sm btn-danger" onclick="stopForward(${fw.local_port})">关闭转发</button>
-          </div>
-        </div>
-        ${fw.last_error ? `<div class="muted" style="color:var(--danger);margin-top:6px;">错误: ${escapeHtml(fw.last_error)}</div>` : ""}
-      </div>
-    `
-      )
-      .join("");
+    fwEl.innerHTML = forwards.map((fw) => renderForwardCard(fw)).join("");
   }
 
   const sel = document.getElementById("console-session-select");
   const prev = sel.value;
   const named = runtimes.filter((r) => r.adopted && r.session_name);
-  if (!named.length) {
+  const authLock = getAuthLockReason();
+  if (authLock) {
+    sel.innerHTML = `<option value="">${escapeHtml(authLock)}</option>`;
+    sel.disabled = true;
+  } else if (!named.length) {
     sel.innerHTML = `<option value="">无可用已命名运行时</option>`;
+    sel.disabled = false;
   } else {
     sel.innerHTML = named
       .map(
@@ -211,10 +516,47 @@ function renderOverview(data) {
           `<option value="${escapeHtml(r.session_name)}">${escapeHtml(r.session_name)} · ${escapeHtml(r.hardware)} · ${escapeHtml(r.endpoint)}</option>`
       )
       .join("");
+    sel.disabled = false;
     if (prev && named.some((r) => r.session_name === prev)) {
       sel.value = prev;
     }
   }
+
+  applyAuthLockState();
+
+  if (!globalState.didAutoRouteUnauth) {
+    globalState.didAutoRouteUnauth = true;
+    if (env.colab_installed && !accounts.length) {
+      switchTab("accounts");
+    }
+  }
+}
+
+function renderForwardCard(fw) {
+  const state = fw.listening ? "is-ok" : fw.alive ? "is-warn" : "is-err";
+  const stateText = fw.listening ? "监听中" : fw.alive ? "连接中" : "已断开";
+  return `
+    <div class="runtime-card">
+      <div class="runtime-card-top">
+        <div class="runtime-main">
+          <div class="gpu-chip g-cpu">${icon("plug", "ic-lg")}</div>
+          <div>
+            <div class="runtime-title">
+              <span>${escapeHtml(fw.local_url)}</span>
+              <span class="muted" style="font-weight:500;">→ ${escapeHtml(fw.session_name)} :${escapeHtml(fw.remote_port)}</span>
+            </div>
+            <div class="runtime-sub">本机端口 ${escapeHtml(fw.local_port)} · 远端端口 ${escapeHtml(fw.remote_port)}</div>
+          </div>
+        </div>
+        <div class="btn-group">
+          <span class="status-dot ${state}">${stateText}</span>
+          <button class="btn btn-sm btn-secondary" onclick="openForwardUrl(${Number(fw.local_port)})">${icon("external")}打开</button>
+          <button class="btn btn-sm btn-secondary" onclick="copyText(${jsArg(fw.local_url)})">${icon("copy")}复制</button>
+          <button class="btn btn-sm btn-danger" onclick="stopForward(${Number(fw.local_port)}, this)">${icon("x")}关闭转发</button>
+        </div>
+      </div>
+      ${fw.last_error ? `<div class="runtime-note" style="color:var(--danger);margin-top:10px;">${icon("alert", "ic-sm")}错误: ${escapeHtml(fw.last_error)}</div>` : ""}
+    </div>`;
 }
 
 function renderRuntimeCard(rt) {
@@ -222,59 +564,56 @@ function renderRuntimeCard(rt) {
   const ka = rt.keepalive;
   const kaOn = Boolean(ka && ka.running);
   const driveState = rt.drive_mounted === true ? "on" : rt.drive_mounted === false ? "off" : "unknown";
-  const driveBtnClass = driveState === "on" ? "btn-accent" : "btn-secondary";
+  const driveBtnClass = driveState === "on" ? "btn-on" : "btn-secondary";
   const driveBtnText =
-    driveState === "on"
-      ? "💾 云盘：已挂载"
-      : driveState === "off"
-        ? "💾 云盘：未挂载"
-        : "💾 云盘：检测中...";
-  const driveMeta =
-    driveState === "on" ? "已挂载" : driveState === "off" ? "未挂载" : "检测中";
-  const kaBtnText = kaOn
-    ? `💓 心跳：已开启 · ${ka.ok_count || 0}`
-    : "💤 心跳：已关闭";
-  const escapedSn = escapeHtml(sn || "");
-  const escapedEp = escapeHtml(rt.endpoint);
+    driveState === "on" ? "云盘：已挂载" : driveState === "off" ? "云盘：未挂载" : "云盘：检测中...";
+  const driveIcon = driveState === "unknown" ? icon("loader", "spin") : icon("drive");
+  const kaBtnText = kaOn ? `心跳：已开启 · ${ka.ok_count || 0}` : "心跳：已关闭";
+  const kaTitle = kaOn ? `防休眠心跳运行中 · 最近状态：${ka.last_status || "就绪"}` : "开启后台防休眠心跳";
+  const a = jsArg(sn || "");
+  const gpu = gpuInfo(rt.hardware);
 
   let actionsHtml = "";
   if (rt.adopted && sn) {
     actionsHtml = `
-      <button class="btn btn-primary" onclick="actionOpenBrowser('${escapedSn}')">🌐 网页直连</button>
-      <button class="btn btn-secondary" onclick="actionCopyUrl('${escapedSn}')">📋 复制直连 URL</button>
-      <button class="btn btn-accent" onclick="actionOpenSsh('${escapedSn}')">💻 SSH 终端</button>
-      <button class="btn ${driveBtnClass}" onclick="toggleMountDrive('${escapedSn}', '${driveState}')">${driveBtnText}</button>
-      <button class="btn btn-secondary" onclick="openForwardModal('${escapedSn}')">🔌 转发端口</button>
-      <button class="btn ${kaOn ? "btn-accent" : "btn-secondary"}" onclick="toggleKeepalive('${escapedSn}', ${kaOn ? "true" : "false"})">
-        ${kaBtnText}
-      </button>
-      <button class="btn btn-secondary" onclick="jumpToConsole('${escapedSn}')">🚀 控制台</button>
-      <button class="btn btn-danger" onclick="actionStopRuntime('${escapedSn}')">⏹ 停止计费</button>
+      <button class="btn btn-primary" onclick="actionOpenSsh(${a}, this)">${icon("terminal")}SSH 终端</button>
+      <button class="btn btn-secondary" onclick="jumpToConsole(${a})">${icon("zap")}控制台</button>
+      <span class="divider"></span>
+      <button class="btn ${driveBtnClass}" onclick="toggleMountDrive(${a}, ${jsArg(driveState)}, this)" ${driveState === "unknown" ? "disabled" : ""}>${driveIcon}${driveBtnText}</button>
+      <button class="btn ${kaOn ? "btn-on" : "btn-secondary"}" title="${escapeHtml(kaTitle)}" onclick="toggleKeepalive(${a}, ${kaOn ? "true" : "false"}, this)">${icon("activity")}${escapeHtml(kaBtnText)}</button>
+      <span class="divider"></span>
+      <button class="btn btn-ghost" onclick="openForwardModal(${a})">${icon("plug")}转发端口</button>
+      <span class="spacer"></span>
+      <button class="btn btn-danger" onclick="actionStopRuntime(${a}, this)">${icon("stop")}销毁实例</button>
     `;
   } else {
-    actionsHtml = `<span class="muted">此为网页端或外部创建的未命名实例，如需释放计费请点击右上角「🧹 幽灵实例清零」。</span>`;
+    actionsHtml = `<div class="runtime-note">${icon("info", "ic-sm")}此为网页端或外部创建的未命名实例，如需释放请点击右上角「销毁所有实例」。</div>`;
   }
 
   return `
-    <div class="runtime-card">
+    <div class="runtime-card ${rt.adopted ? "" : "is-external"}">
       <div class="runtime-card-top">
-        <div class="runtime-title">
-          <span class="badge ${rt.adopted ? "badge-ok" : "badge-warn"}">${rt.adopted ? "已纳管" : "外部实例"}</span>
-          <span>${escapeHtml(rt.display_name)}</span>
-          <span class="badge">${escapeHtml(rt.hardware)} · ${escapeHtml(rt.shape)}</span>
+        <div class="runtime-main">
+          <div class="gpu-chip ${gpu.cls}">${escapeHtml(gpu.short)}</div>
+          <div style="min-width:0;">
+            <div class="runtime-title">
+              <span>${escapeHtml(rt.display_name)}</span>
+              <span class="badge ${rt.adopted ? "badge-ok" : "badge-warn"}">${rt.adopted ? "已纳管" : "外部实例"}</span>
+            </div>
+            <div class="runtime-sub">
+              <span>${escapeHtml(rt.hardware)} · ${escapeHtml(rt.shape)} · ${escapeHtml(rt.variant)}</span>
+              <code title="点击复制 Endpoint" onclick="copyText(${jsArg(rt.endpoint)})">${escapeHtml(rt.endpoint)}</code>
+            </div>
+          </div>
         </div>
-        <span class="badge">${escapeHtml(rt.status)}</span>
-      </div>
-      <div class="runtime-meta">
-        <span>Endpoint: <code>${escapedEp}</code></span>
-        <span>类型: ${escapeHtml(rt.variant)}</span>
-        <span>云盘: ${driveMeta}</span>
-        <span>心跳: ${kaOn ? `已开启 (${escapeHtml(ka.last_status || "就绪")})` : "已关闭"}</span>
+        <span class="status-dot ${statusClass(rt.status)}">${escapeHtml(rt.status)}</span>
       </div>
       <div class="runtime-actions">${actionsHtml}</div>
     </div>
   `;
 }
+
+const ENV_ICONS = ["terminal", "box", "user", "shield", "key", "monitor"];
 
 function renderEnvChecks(env) {
   const grid = document.getElementById("env-checks-grid");
@@ -299,7 +638,7 @@ function renderEnvChecks(env) {
       title: "Google 账号授权",
       ok: env.accounts_configured,
       badge: env.accounts_configured ? "已配置" : "未登录",
-      detail: env.account_summary || "请点击下方登录授权 Google 账号",
+      detail: env.account_summary || "请在「账号与设置」中添加并授权 Google 账号",
     },
     {
       title: "Windows OpenSSH",
@@ -322,13 +661,16 @@ function renderEnvChecks(env) {
   ];
   grid.innerHTML = cards
     .map(
-      (c) => `
-    <div class="env-card">
-      <div class="env-card-title">
-        <span>${c.title}</span>
-        <span class="badge ${c.ok ? "badge-ok" : "badge-warn"}">${escapeHtml(c.badge)}</span>
+      (c, i) => `
+    <div class="env-card ${c.ok ? "" : "is-warn"}">
+      <div class="env-icon">${icon(ENV_ICONS[i])}</div>
+      <div class="env-body">
+        <div class="env-card-title">
+          <span>${c.title}</span>
+          <span class="badge ${c.ok ? "badge-ok" : "badge-warn"}">${escapeHtml(c.badge)}</span>
+        </div>
+        <div class="env-card-detail">${escapeHtml(c.detail)}</div>
       </div>
-      <div class="env-card-detail">${escapeHtml(c.detail)}</div>
     </div>
   `
     )
@@ -338,33 +680,39 @@ function renderEnvChecks(env) {
 function renderAccounts(accounts) {
   const el = document.getElementById("accounts-list");
   if (!accounts.length) {
-    el.innerHTML = `<div class="empty-state">尚未配置任何 Google 账号，请点击「＋ 添加新 Google 账号」。</div>`;
+    el.innerHTML = emptyState("user", "尚未配置任何 Google 账号", "点击右上角「添加新 Google 账号」开始授权。");
     return;
   }
   el.innerHTML = accounts
-    .map(
-      (acc) => `
+    .map((acc) => {
+      const a = jsArg(acc.name);
+      const initial = escapeHtml(String(acc.name || acc.email || "?").trim().charAt(0) || "?");
+      return `
     <div class="runtime-card">
       <div class="runtime-card-top">
-        <div class="runtime-title">
-          <span class="badge ${acc.active ? "badge-ok" : ""}">${acc.active ? "当前活跃" : "备用"}</span>
-          <span>${escapeHtml(acc.name)}</span>
-          <span class="muted">${escapeHtml(acc.email)}</span>
+        <div class="account-row">
+          <div class="avatar ${acc.active ? "" : "is-idle"}">${initial}</div>
+          <div class="account-info">
+            <div class="account-name">
+              ${escapeHtml(acc.name)}
+              <span class="badge ${acc.active ? "badge-ok" : ""}">${acc.active ? "当前活跃" : "备用"}</span>
+            </div>
+            <div class="account-email">${escapeHtml(acc.email)}</div>
+          </div>
         </div>
         <div class="btn-group">
-          ${!acc.active ? `<button class="btn btn-sm btn-primary" onclick="switchAccount('${escapeHtml(acc.name)}')">切换为此账号</button>` : ""}
-          <button class="btn btn-sm btn-secondary" onclick="reloginAccount('${escapeHtml(acc.name)}')">重新授权</button>
-          <button class="btn btn-sm btn-danger" onclick="removeAccount('${escapeHtml(acc.name)}', ${acc.active ? "true" : "false"})">🗑️ 删除</button>
+          ${!acc.active ? `<button class="btn btn-sm btn-primary" onclick="switchAccount(${a}, this)">${icon("swap")}切换为此账号</button>` : ""}
+          <button class="btn btn-sm btn-secondary" onclick="reloginAccount(${a}, this)">${icon("key")}重新授权</button>
+          <button class="btn btn-sm btn-danger" onclick="removeAccount(${a}, ${acc.active ? "true" : "false"}, this)">${icon("trash")}删除</button>
         </div>
       </div>
       <div class="runtime-meta">
-        <span>Colab 认证: ${escapeHtml(acc.colab_auth)}</span>
-        <span>Drive 认证: ${escapeHtml(acc.drive_auth)}</span>
-        <span>会话: ${escapeHtml(acc.sessions_summary)}</span>
+        <span class="meta-tag">Colab 认证: ${escapeHtml(acc.colab_auth)}</span>
+        <span class="meta-tag">Drive 认证: ${escapeHtml(acc.drive_auth)}</span>
+        <span class="meta-tag">会话: ${escapeHtml(acc.sessions_summary)}</span>
       </div>
-    </div>
-  `
-    )
+    </div>`;
+    })
     .join("");
 }
 
@@ -374,19 +722,19 @@ function renderPresets() {
   const box = document.getElementById("preset-buttons");
   const list = globalState.presets || [];
   if (!list.length) {
-    box.innerHTML = `<span class="muted">暂无一键指令，点击上方「＋ 新建指令」或「📥 导入」添加。</span>`;
+    box.innerHTML = `<span class="muted">暂无一键指令，点击上方「新建」或「导入」添加。</span>`;
     return;
   }
   box.innerHTML = list
-    .map(
-      (p, idx) => `
+    .map((p, idx) => {
+      const isPy = (p.language || "bash") === "python";
+      return `
     <div class="preset-chip" title="${escapeHtml(p.description || p.command)}">
-      <button class="preset-chip-run" onclick="applyPreset(${idx})">📌 ${escapeHtml(p.name)}</button>
-      <button class="preset-chip-op" title="编辑指令" onclick="openPresetModal(${idx})">✏️</button>
-      <button class="preset-chip-op preset-chip-del" title="删除指令" onclick="deletePreset('${escapeHtml(p.id)}', '${escapeHtml(p.name)}')">🗑️</button>
-    </div>
-  `
-    )
+      <button class="preset-chip-run" onclick="applyPreset(${idx})"><span class="lang-tag ${isPy ? "py" : ""}">${isPy ? "py" : "sh"}</span>${escapeHtml(p.name)}</button>
+      <button class="preset-chip-op" title="编辑指令" onclick="openPresetModal(${idx})">${icon("edit")}</button>
+      <button class="preset-chip-op preset-chip-del" title="删除指令" onclick="deletePreset(${jsArg(p.id)}, ${jsArg(p.name)})">${icon("trash")}</button>
+    </div>`;
+    })
     .join("");
 }
 
@@ -394,9 +742,10 @@ function applyPreset(idx) {
   const p = (globalState.presets || [])[idx];
   if (!p) return;
   document.getElementById("console-lang").value = p.language || "bash";
-  document.getElementById("console-code").value = p.command || "";
-  document.getElementById("console-log-path").value = p.log_path || "/tmp/colab_task.log";
-  toast(`已填充指令：${p.name}`);
+  const codeEl = document.getElementById("console-code");
+  codeEl.value = p.command || "";
+  codeEl.focus();
+  toast(`已填充指令：${p.name}`, "info");
 }
 
 function openPresetModal(idx = null, fromCurrent = false) {
@@ -408,7 +757,6 @@ function openPresetModal(idx = null, fromCurrent = false) {
     document.getElementById("preset-edit-name").value = p.name || "";
     document.getElementById("preset-edit-lang").value = p.language || "bash";
     document.getElementById("preset-edit-desc").value = p.description || "";
-    document.getElementById("preset-edit-log").value = p.log_path || "/tmp/colab_task.log";
     document.getElementById("preset-edit-cmd").value = p.command || "";
   } else {
     document.getElementById("preset-edit-id").value = "";
@@ -417,14 +765,9 @@ function openPresetModal(idx = null, fromCurrent = false) {
       ? document.getElementById("console-lang").value
       : "bash";
     document.getElementById("preset-edit-desc").value = "";
-    document.getElementById("preset-edit-log").value = fromCurrent
-      ? document.getElementById("console-log-path").value || "/tmp/colab_task.log"
-      : "/tmp/colab_task.log";
-    document.getElementById("preset-edit-cmd").value = fromCurrent
-      ? document.getElementById("console-code").value
-      : "";
+    document.getElementById("preset-edit-cmd").value = fromCurrent ? document.getElementById("console-code").value : "";
   }
-  document.getElementById("modal-preset").classList.remove("hidden");
+  openModal("modal-preset");
 }
 
 async function savePresetFromModal() {
@@ -434,23 +777,33 @@ async function savePresetFromModal() {
     name: document.getElementById("preset-edit-name").value.trim(),
     language: document.getElementById("preset-edit-lang").value,
     description: document.getElementById("preset-edit-desc").value.trim(),
-    log_path: document.getElementById("preset-edit-log").value.trim() || "/tmp/colab_task.log",
+    log_path: "/tmp/colab_task.log",
     command: document.getElementById("preset-edit-cmd").value,
     mount_drive_first: false,
   };
-  try {
-    const presets = await api("/api/presets", "POST", payload);
-    globalState.presets = presets;
-    renderPresets();
-    closeModals();
-    toast(`已保存指令：${payload.name}`);
-  } catch (err) {
-    toast(`保存指令失败: ${err.message}`, "err");
-  }
+  if (!payload.name) return toast("请填写指令名称", "warn");
+  if (!payload.command.trim()) return toast("请填写命令 / 代码内容", "warn");
+  await withBusy(document.getElementById("btn-preset-save-modal"), async () => {
+    try {
+      const presets = await api("/api/presets", "POST", payload);
+      globalState.presets = presets;
+      renderPresets();
+      closeModals();
+      toast(`已保存指令：${payload.name}`);
+    } catch (err) {
+      toast(`保存指令失败: ${err.message}`, "err");
+    }
+  });
 }
 
 async function deletePreset(id, name) {
-  if (!confirm(`确定要删除一键指令「${name}」吗？`)) return;
+  const ok = await confirmDialog({
+    title: "删除一键指令",
+    message: `确定要删除一键指令「${name}」吗？此操作不可撤销。`,
+    okText: "删除",
+    danger: true,
+  });
+  if (!ok) return;
   try {
     const presets = await api(`/api/presets/${encodeURIComponent(id)}`, "DELETE");
     globalState.presets = presets;
@@ -476,7 +829,7 @@ function exportPresets() {
 async function confirmImportPresets() {
   const raw = document.getElementById("preset-import-text").value.trim();
   const mode = document.getElementById("preset-import-mode").value;
-  if (!raw) return toast("请先选择文件或粘贴 JSON", "err");
+  if (!raw) return toast("请先选择文件或粘贴 JSON", "warn");
   let parsed;
   try {
     parsed = JSON.parse(raw);
@@ -484,6 +837,15 @@ async function confirmImportPresets() {
     return toast(`JSON 格式有误: ${e.message}`, "err");
   }
   const items = Array.isArray(parsed) ? parsed : [parsed];
+  if (mode === "replace") {
+    const ok = await confirmDialog({
+      title: "替换全部指令",
+      message: `将用导入的 ${items.length} 条指令替换现有全部指令，确定继续？`,
+      okText: "替换",
+      danger: true,
+    });
+    if (!ok) return;
+  }
   try {
     const presets = await api("/api/presets/import", "POST", { items, mode });
     globalState.presets = presets;
@@ -497,32 +859,38 @@ async function confirmImportPresets() {
 
 /* ==================== 运行时动作 ==================== */
 
-async function actionOpenBrowser(sn) {
-  try {
-    const res = await api("/api/runtimes/open-browser", "POST", { session_name: sn });
-    const who = res.account_email ? ` (${res.account_email})` : "";
-    toast(`已在浏览器打开 [${sn}] 附着页面${who}`);
-  } catch (err) {
-    toast(`网页直连失败: ${err.message}`, "err");
-  }
+async function actionOpenBrowser(sn, btn) {
+  await withBusy(btn, async () => {
+    try {
+      const res = await api("/api/runtimes/open-browser", "POST", { session_name: sn });
+      const who = res.account_email ? ` (${res.account_email})` : "";
+      toast(`已在浏览器打开 [${sn}] 附着页面${who}`);
+    } catch (err) {
+      toast(`网页直连失败: ${err.message}`, "err");
+    }
+  });
 }
 
-async function actionCopyUrl(sn) {
-  try {
-    const res = await api("/api/runtimes/url", "POST", { session_name: sn });
-    await copyText(res.url);
-  } catch (err) {
-    toast(`获取直连 URL 失败: ${err.message}`, "err");
-  }
+async function actionCopyUrl(sn, btn) {
+  await withBusy(btn, async () => {
+    try {
+      const res = await api("/api/runtimes/url", "POST", { session_name: sn });
+      await copyText(res.url);
+    } catch (err) {
+      toast(`获取直连 URL 失败: ${err.message}`, "err");
+    }
+  });
 }
 
-async function actionOpenSsh(sn) {
-  try {
-    const res = await api("/api/runtimes/open-ssh", "POST", { session_name: sn });
-    toast(`已通过 ${res.launcher} 打开 [${sn}] SSH 终端`);
-  } catch (err) {
-    toast(`启动 SSH 终端失败: ${err.message}`, "err");
-  }
+async function actionOpenSsh(sn, btn) {
+  await withBusy(btn, async () => {
+    try {
+      const res = await api("/api/runtimes/open-ssh", "POST", { session_name: sn });
+      toast(`已通过 ${res.launcher} 打开 [${sn}] SSH 终端`);
+    } catch (err) {
+      toast(`启动 SSH 终端失败: ${err.message}`, "err");
+    }
+  });
 }
 
 function updateCachedDriveState(sn, mounted) {
@@ -542,16 +910,12 @@ function updateCachedDriveState(sn, mounted) {
 async function probeMissingDriveStatus(runtimes) {
   for (const rt of runtimes) {
     const sn = rt.session_name;
-    if (!rt.adopted || !sn || rt.drive_mounted !== null && rt.drive_mounted !== undefined) continue;
+    if (!rt.adopted || !sn || (rt.drive_mounted !== null && rt.drive_mounted !== undefined)) continue;
     if (globalState.probingDrive.has(sn)) continue;
     globalState.probingDrive.add(sn);
     api("/api/runtimes/drive-status", "POST", { session_name: sn })
       .then((res) => {
-        if (typeof res.mounted === "boolean") {
-          updateCachedDriveState(sn, res.mounted);
-        } else {
-          updateCachedDriveState(sn, false);
-        }
+        updateCachedDriveState(sn, typeof res.mounted === "boolean" ? res.mounted : false);
       })
       .catch(() => {})
       .finally(() => {
@@ -560,79 +924,107 @@ async function probeMissingDriveStatus(runtimes) {
   }
 }
 
-async function toggleMountDrive(sn, driveState) {
-  if (driveState === "on") {
-    toast(`正在为 [${sn}] 卸载 Google Drive...`);
+async function toggleMountDrive(sn, driveState, btn) {
+  await withBusy(btn, async () => {
+    if (driveState === "on") {
+      toast(`正在为 [${sn}] 卸载 Google Drive...`, "info");
+      try {
+        await api("/api/runtimes/unmount-drive", "POST", { session_name: sn });
+        toast(`[${sn}] 云盘已卸载`);
+        updateCachedDriveState(sn, false);
+      } catch (err) {
+        toast(`卸载云盘失败: ${err.message}`, "err");
+      }
+      return;
+    }
+    toast(`正在为 [${sn}] 静默挂载 Google Drive...`, "info");
     try {
-      await api("/api/runtimes/unmount-drive", "POST", { session_name: sn });
-      toast(`[${sn}] 云盘已卸载`);
-      updateCachedDriveState(sn, false);
+      await api("/api/runtimes/mount-drive", "POST", { session_name: sn });
+      toast(`[${sn}] 云盘挂载成功`);
+      updateCachedDriveState(sn, true);
     } catch (err) {
-      toast(`卸载云盘失败: ${err.message}`, "err");
+      toast(`挂载云盘失败: ${err.message}`, "err");
     }
-    return;
-  }
-  toast(`正在为 [${sn}] 静默挂载 Google Drive...`);
-  try {
-    await api("/api/runtimes/mount-drive", "POST", { session_name: sn });
-    toast(`[${sn}] 云盘挂载成功`);
-    updateCachedDriveState(sn, true);
-  } catch (err) {
-    toast(`挂载云盘失败: ${err.message}`, "err");
-  }
+  });
 }
 
-async function actionStopRuntime(sn) {
-  if (!confirm(`确定要停止并销毁运行时 [${sn}] 吗？未保存到云盘的文件将丢失。`)) return;
-  try {
-    await api("/api/runtimes/stop", "POST", { session_name: sn });
-    toast(`已停止运行时 [${sn}]`);
-    await refreshOverview();
-  } catch (err) {
-    toast(`停止失败: ${err.message}`, "err");
-  }
+async function actionStopRuntime(sn, btn) {
+  const ok = await confirmDialog({
+    title: `销毁实例 [${sn}]`,
+    message: "确定要销毁该运行时实例吗？\n未保存到云盘的文件将全部丢失。",
+    okText: "销毁实例",
+    danger: true,
+  });
+  if (!ok) return;
+  await withBusy(btn, async () => {
+    try {
+      await api("/api/runtimes/stop", "POST", { session_name: sn });
+      toast(`已销毁实例 [${sn}]`);
+      await refreshOverview();
+    } catch (err) {
+      toast(`销毁失败: ${err.message}`, "err");
+    }
+  });
 }
 
-async function toggleKeepalive(sn, isRunning) {
-  try {
-    if (isRunning) {
-      await api("/api/keepalive/stop", "POST", { session_name: sn });
-      toast(`已关闭 [${sn}] 后台防休眠心跳`);
-    } else {
-      await api("/api/keepalive/start", "POST", { session_name: sn });
-      toast(`已开启 [${sn}] 后台防休眠心跳`);
+async function toggleKeepalive(sn, isRunning, btn) {
+  await withBusy(btn, async () => {
+    try {
+      if (isRunning) {
+        await api("/api/keepalive/stop", "POST", { session_name: sn });
+        toast(`已关闭 [${sn}] 后台防休眠心跳`);
+      } else {
+        await api("/api/keepalive/start", "POST", { session_name: sn });
+        toast(`已开启 [${sn}] 后台防休眠心跳`);
+      }
+      await refreshOverview();
+    } catch (err) {
+      toast(`切换心跳失败: ${err.message}`, "err");
     }
-    await refreshOverview();
-  } catch (err) {
-    toast(`切换心跳失败: ${err.message}`, "err");
-  }
+  });
 }
 
 function jumpToConsole(sn) {
   document.getElementById("console-session-select").value = sn;
   switchTab("console");
+  setTimeout(() => document.getElementById("console-code").focus(), 60);
 }
 
 function openForwardModal(sn) {
   document.getElementById("fw-session-name").value = sn;
-  document.getElementById("modal-forward").classList.remove("hidden");
+  openModal("modal-forward");
+  setTimeout(() => document.getElementById("fw-remote-port").select(), 40);
 }
 
-async function stopForward(localPort) {
-  try {
-    await api("/api/forwards/stop", "POST", { local_port: localPort });
-    toast(`已关闭本地端口 ${localPort} 转发`);
-    await refreshOverview();
-  } catch (err) {
-    toast(`关闭转发失败: ${err.message}`, "err");
-  }
+async function stopForward(localPort, btn) {
+  await withBusy(btn, async () => {
+    try {
+      await api("/api/forwards/stop", "POST", { local_port: localPort });
+      toast(`已关闭本地端口 ${localPort} 转发`);
+      await refreshOverview();
+    } catch (err) {
+      toast(`关闭转发失败: ${err.message}`, "err");
+    }
+  });
 }
 
 async function openForwardUrl(localPort) {
-  await api("/api/forwards/open", "POST", { local_port: localPort });
+  try {
+    await api("/api/forwards/open", "POST", { local_port: localPort });
+  } catch (err) {
+    toast(`打开失败: ${err.message}`, "err");
+  }
 }
 
 /* ==================== 运行时异步申请与提醒 ==================== */
+
+function setProvisionProgress(state, pct) {
+  const wrap = document.getElementById("provision-progress");
+  const bar = document.getElementById("provision-progress-bar");
+  if (!wrap || !bar) return;
+  wrap.className = `progress ${state}`;
+  bar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+}
 
 function renderProvisionBox(prov) {
   const box = document.getElementById("provision-box");
@@ -651,30 +1043,35 @@ function renderProvisionBox(prov) {
 
   if (prov.status === "running") {
     badge.className = "badge badge-warn";
-    badge.textContent = `尝试 ${prov.attempt}/${prov.max_retries}`;
+    badge.innerHTML = `${icon("loader", "spin ic-sm")}尝试 ${escapeHtml(prov.attempt)}/${escapeHtml(prov.max_retries)}`;
     title.textContent = `正在申请运行时 [${prov.session_name}] · 目标 ${prov.requested_spec}`;
-    actions.innerHTML = `<button class="btn btn-sm btn-danger" onclick="cancelProvision()">⏹ 取消申请</button>`;
+    actions.innerHTML = `<button class="btn btn-sm btn-danger" onclick="cancelProvision(this)">${icon("stop")}取消申请</button>`;
+    const max = Number(prov.max_retries) || 1;
+    const cur = Number(prov.attempt) || 0;
+    setProvisionProgress("is-running", Math.max(8, (cur / max) * 100));
   } else if (prov.status === "success") {
     const res = prov.result || {};
-    const sn = escapeHtml(res.session_name || prov.session_name);
+    const a = jsArg(res.session_name || prov.session_name);
     badge.className = "badge badge-ok";
-    badge.textContent = "创建成功";
+    badge.innerHTML = `${icon("check-circle", "ic-sm")}创建成功`;
     title.textContent = `[${res.session_name || prov.session_name}] 已就绪 · ${res.hardware || ""} ${res.shape || ""}`;
     actions.innerHTML = `
-      <button class="btn btn-sm btn-primary" onclick="actionOpenBrowser('${sn}')">🌐 网页直连</button>
-      <button class="btn btn-sm btn-accent" onclick="actionOpenSsh('${sn}')">💻 SSH 终端</button>
-      <button class="btn btn-sm btn-secondary" onclick="dismissProvisionBox()">关闭</button>
+      <button class="btn btn-sm btn-primary" onclick="actionOpenSsh(${a}, this)">${icon("terminal")}SSH 终端</button>
+      <button class="btn btn-sm btn-ghost" onclick="dismissProvisionBox()">关闭</button>
     `;
+    setProvisionProgress("is-ok", 100);
   } else if (prov.status === "cancelled") {
     badge.className = "badge";
     badge.textContent = "已取消";
     title.textContent = `已取消申请 [${prov.session_name}]`;
-    actions.innerHTML = `<button class="btn btn-sm btn-secondary" onclick="dismissProvisionBox()">关闭</button>`;
+    actions.innerHTML = `<button class="btn btn-sm btn-ghost" onclick="dismissProvisionBox()">关闭</button>`;
+    setProvisionProgress("", 100);
   } else {
     badge.className = "badge badge-err";
-    badge.textContent = "申请失败";
+    badge.innerHTML = `${icon("x-circle", "ic-sm")}申请失败`;
     title.textContent = prov.error || `申请 [${prov.session_name}] 失败`;
-    actions.innerHTML = `<button class="btn btn-sm btn-secondary" onclick="dismissProvisionBox()">关闭</button>`;
+    actions.innerHTML = `<button class="btn btn-sm btn-ghost" onclick="dismissProvisionBox()">关闭</button>`;
+    setProvisionProgress("is-err", 100);
   }
 }
 
@@ -682,13 +1079,15 @@ function dismissProvisionBox() {
   document.getElementById("provision-box").classList.add("hidden");
 }
 
-async function cancelProvision() {
-  try {
-    await api("/api/runtimes/provision-cancel", "POST");
-    toast("已发送取消请求");
-  } catch (err) {
-    toast(err.message, "err");
-  }
+async function cancelProvision(btn) {
+  await withBusy(btn, async () => {
+    try {
+      await api("/api/runtimes/provision-cancel", "POST");
+      toast("已发送取消请求", "info");
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
 }
 
 async function pollProvisionStatus() {
@@ -710,6 +1109,18 @@ async function pollProvisionStatus() {
 
 /* ==================== 控制台执行 ==================== */
 
+function setConsoleStatus(state, text, title = null) {
+  const el = document.getElementById("console-status");
+  if (el) {
+    el.className = `term-status ${state ? `is-${state}` : ""}`;
+    el.textContent = text;
+  }
+  if (title !== null) {
+    const t = document.getElementById("console-term-title");
+    if (t) t.textContent = title;
+  }
+}
+
 function setDetectedTunnel(url) {
   const box = document.getElementById("detected-tunnel-box");
   if (!url) return;
@@ -719,61 +1130,31 @@ function setDetectedTunnel(url) {
 }
 
 async function runConsoleSync() {
+  const lockReason = getAuthLockReason();
+  if (lockReason) return toast(lockReason, "warn");
   const sn = document.getElementById("console-session-select").value;
   const code = document.getElementById("console-code").value.trim();
   const language = document.getElementById("console-lang").value;
-  if (!sn) return toast("请先选择一个已命名运行时会话", "err");
-  if (!code) return toast("请输入要执行的命令或代码", "err");
+  if (!sn) return toast("请先选择一个已命名运行时会话", "warn");
+  if (!code) return toast("请输入要执行的命令或代码", "warn");
 
+  const btn = document.getElementById("btn-exec-sync");
   const outEl = document.getElementById("console-output");
-  outEl.textContent = `[执行中] 正在向 [${sn}] 投递 ${language} 代码...`;
-  try {
-    const res = await api("/api/exec", "POST", { session_name: sn, code, language, timeout: 35, retries: 3 });
-    const header = `=== ${res.ok ? "执行成功" : "执行失败"} (耗时 ${res.elapsed_sec}s, 尝试 ${res.attempts} 次) ===\n`;
-    outEl.textContent = header + (res.stdout || "") + (res.stderr ? `\n[STDERR]\n${res.stderr}` : "");
-    if (res.detected_tunnel_url) setDetectedTunnel(res.detected_tunnel_url);
-  } catch (err) {
-    outEl.textContent = `[错误] ${err.message}`;
-  }
-}
-
-async function tailRemoteLog(isAutoPoll = false) {
-  const sn = document.getElementById("console-session-select").value;
-  const log_path = document.getElementById("console-log-path").value.trim() || "/tmp/colab_task.log";
-  const outEl = document.getElementById("console-output");
-  const btn = document.getElementById("btn-tail-log");
-  if (!sn) {
-    if (!isAutoPoll) {
-      toast("请先选择一个目标会话", "err");
-      outEl.textContent = "[提示] 当前未选择或无活跃的已命名运行时会话。";
+  await withBusy(btn, async () => {
+    outEl.textContent = `[执行中] 正在向 [${sn}] 投递 ${language} 代码...`;
+    setConsoleStatus("run", "执行中", `${sn} — ${language}`);
+    try {
+      const res = await api("/api/exec", "POST", { session_name: sn, code, language, timeout: 35, retries: 3 });
+      const header = `=== ${res.ok ? "执行成功" : "执行失败"} (耗时 ${res.elapsed_sec}s, 尝试 ${res.attempts} 次) ===\n`;
+      outEl.textContent = header + (res.stdout || "") + (res.stderr ? `\n[STDERR]\n${res.stderr}` : "");
+      outEl.scrollTop = outEl.scrollHeight;
+      setConsoleStatus(res.ok ? "ok" : "err", res.ok ? `成功 · ${res.elapsed_sec}s` : "失败");
+      if (res.detected_tunnel_url) setDetectedTunnel(res.detected_tunnel_url);
+    } catch (err) {
+      outEl.textContent = `[错误] ${err.message}`;
+      setConsoleStatus("err", "错误");
     }
-    return;
-  }
-  if (btn && !isAutoPoll) {
-    btn.disabled = true;
-    btn.textContent = "⏳ 拉取中...";
-    outEl.textContent = `[拉取中] 正在从 [${sn}] 读取 ${log_path} ...`;
-  }
-  try {
-    const res = await api("/api/exec/tail", "POST", { session_name: sn, log_path, lines: 100 });
-    const body = res.stdout || res.stderr || "(空)";
-    outEl.textContent = `[${new Date().toLocaleTimeString()}] ${log_path} (${res.ok ? "成功" : "异常"})\n${body}`;
-    outEl.scrollTop = outEl.scrollHeight;
-    if (res.detected_tunnel_url) setDetectedTunnel(res.detected_tunnel_url);
-    if (!isAutoPoll) {
-      toast(res.ok ? "远端日志已刷新" : `拉取日志返回异常: ${res.stderr || "请检查会话连接"}`, res.ok ? "ok" : "err");
-    }
-  } catch (err) {
-    if (!isAutoPoll) {
-      outEl.textContent = `[错误] 拉取远端日志失败: ${err.message}`;
-      toast(`拉取日志失败: ${err.message}`, "err");
-    }
-  } finally {
-    if (btn) {
-      btn.disabled = false;
-      btn.textContent = "📄 拉取远端日志";
-    }
-  }
+  });
 }
 
 /* ==================== CLI 一键安装与设置 ==================== */
@@ -782,7 +1163,8 @@ async function startInstallCli() {
   const method = document.getElementById("install-method").value;
   try {
     const res = await api("/api/env/install-cli", "POST", { method, upgrade: true });
-    toast(res.message);
+    toast(res.message, "info");
+    setBusy(document.getElementById("btn-install-cli"), true);
     if (globalState.installPollTimer) clearInterval(globalState.installPollTimer);
     globalState.installPollTimer = setInterval(pollInstallStatus, 1200);
     pollInstallStatus();
@@ -800,6 +1182,7 @@ async function pollInstallStatus() {
     if (!snap.running && globalState.installPollTimer) {
       clearInterval(globalState.installPollTimer);
       globalState.installPollTimer = null;
+      setBusy(document.getElementById("btn-install-cli"), false);
       if (snap.status === "success") {
         toast("google-colab-cli 安装/升级成功！");
         await refreshOverview(false, true);
@@ -825,53 +1208,487 @@ async function loadSettingsUI() {
   renderPresets();
 }
 
-async function switchAccount(name) {
-  try {
-    await api("/api/accounts/switch", "POST", { account_name: name });
-    toast(`已切换至账号 ${name}`);
-    await refreshOverview();
-  } catch (err) {
-    toast(`切换失败: ${err.message}`, "err");
-  }
+async function switchAccount(name, btn) {
+  await withBusy(btn, async () => {
+    try {
+      await api("/api/accounts/switch", "POST", { account_name: name });
+      toast(`已切换至账号 ${name}`);
+      await refreshOverview();
+    } catch (err) {
+      toast(`切换失败: ${err.message}`, "err");
+    }
+  });
 }
 
-async function reloginAccount(name) {
-  try {
-    await api("/api/env/account-login", "POST", { account_name: name, is_new: false });
-    toast("已打开终端授权窗口，请按提示完成登录");
-  } catch (err) {
-    toast(err.message, "err");
-  }
+async function reloginAccount(name, btn) {
+  await withBusy(btn, async () => {
+    try {
+      await api("/api/env/account-login", "POST", { account_name: name, is_new: false });
+      toast("已打开终端授权窗口，请按提示完成登录", "info");
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
 }
 
-async function removeAccount(name, isActive) {
+async function removeAccount(name, isActive, btn) {
   const tip = isActive
     ? `「${name}」是当前活跃账号，确定要强制删除该账号及其本地登录状态吗？`
     : `确定要删除备用账号「${name}」吗？`;
-  if (!confirm(tip)) return;
-  try {
-    await api("/api/accounts/remove", "POST", { account_name: name });
-    toast(`已删除账号 [${name}]`);
-    await refreshOverview(false, true);
-  } catch (err) {
-    toast(`删除账号失败: ${err.message}`, "err");
+  const ok = await confirmDialog({ title: "删除账号", message: tip, okText: "删除", danger: true });
+  if (!ok) return;
+  await withBusy(btn, async () => {
+    try {
+      await api("/api/accounts/remove", "POST", { account_name: name });
+      toast(`已删除账号 [${name}]`);
+      await refreshOverview(false, true);
+    } catch (err) {
+      toast(`删除账号失败: ${err.message}`, "err");
+    }
+  });
+}
+
+/* ==================== 自定义下拉框（替代原生 OS select 弹出菜单） ==================== */
+
+let activeCustomSelect = null;
+
+function closeActiveCustomSelect() {
+  if (!activeCustomSelect) return false;
+  const { close } = activeCustomSelect;
+  close();
+  return true;
+}
+
+function enhanceSelect(sel) {
+  if (!sel || sel.dataset.cselectInit === "1" || sel.classList.contains("hidden")) return;
+  sel.dataset.cselectInit = "1";
+
+  const wrap = document.createElement("div");
+  wrap.className = "cselect-wrap";
+  if (sel.style.width) {
+    wrap.style.width = sel.style.width;
+    wrap.style.flex = "0 0 auto";
   }
+
+  sel.parentNode.insertBefore(wrap, sel);
+  wrap.appendChild(sel);
+  sel.classList.add("cselect-native");
+  sel.tabIndex = -1;
+
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "cselect-btn";
+  btn.setAttribute("aria-haspopup", "listbox");
+  btn.setAttribute("aria-expanded", "false");
+  btn.innerHTML =
+    `<span class="cselect-label"></span>` +
+    `<svg class="cselect-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>`;
+  wrap.appendChild(btn);
+
+  const labelEl = btn.querySelector(".cselect-label");
+  let menu = null;
+  let focusedIdx = -1;
+
+  const syncState = () => {
+    const selectedOpt =
+      sel.selectedIndex >= 0 && sel.options[sel.selectedIndex]
+        ? sel.options[sel.selectedIndex]
+        : sel.options[0] || null;
+    labelEl.textContent = selectedOpt ? selectedOpt.textContent.trim() : "";
+    btn.disabled = Boolean(sel.disabled);
+    if (menu) renderMenuOptions();
+  };
+
+  const renderMenuOptions = () => {
+    if (!menu) return;
+    menu.innerHTML = "";
+    const curVal = sel.value;
+    Array.from(sel.options).forEach((opt, idx) => {
+      const item = document.createElement("button");
+      item.type = "button";
+      item.className = "cselect-opt";
+      item.setAttribute("role", "option");
+      const isSelected = idx === sel.selectedIndex || (opt.value === curVal && sel.selectedIndex < 0);
+      if (isSelected) {
+        item.classList.add("is-selected");
+        item.setAttribute("aria-selected", "true");
+        if (focusedIdx < 0) focusedIdx = idx;
+      } else {
+        item.setAttribute("aria-selected", "false");
+      }
+      if (opt.disabled) item.disabled = true;
+
+      const textSpan = document.createElement("span");
+      textSpan.className = "cselect-opt-text";
+      textSpan.textContent = opt.textContent.trim();
+
+      item.appendChild(textSpan);
+      item.insertAdjacentHTML(
+        "beforeend",
+        `<svg class="cselect-check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 6 9 17l-5-5"/></svg>`
+      );
+
+      item.addEventListener("click", (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        if (opt.disabled) return;
+        const changed = sel.value !== opt.value || sel.selectedIndex !== idx;
+        sel.selectedIndex = idx;
+        sel.value = opt.value;
+        closeMenu(true);
+        if (changed) {
+          sel.dispatchEvent(new Event("change", { bubbles: true }));
+        }
+      });
+      menu.appendChild(item);
+    });
+    updateFocusedOption(focusedIdx);
+  };
+
+  const updateFocusedOption = (nextIdx) => {
+    if (!menu) return;
+    const opts = Array.from(menu.querySelectorAll(".cselect-opt"));
+    if (!opts.length) return;
+    const clamped = Math.max(0, Math.min(nextIdx, opts.length - 1));
+    focusedIdx = clamped;
+    opts.forEach((el, i) => el.classList.toggle("is-focused", i === clamped));
+    opts[clamped]?.scrollIntoView({ block: "nearest" });
+  };
+
+  const positionMenu = () => {
+    if (!menu) return;
+    const rect = btn.getBoundingClientRect();
+    const gap = 6;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const minW = Math.max(rect.width, 140);
+    menu.style.minWidth = `${minW}px`;
+    menu.style.maxWidth = `${Math.max(minW, Math.min(vw - 16, 420))}px`;
+
+    const menuH = Math.min(menu.scrollHeight || 220, 260);
+    const spaceBelow = vh - rect.bottom - gap - 8;
+    const spaceAbove = rect.top - gap - 8;
+    const openUp = spaceBelow < menuH && spaceAbove > spaceBelow;
+    const top = openUp
+      ? Math.max(8, rect.top - Math.min(menuH, spaceAbove) - gap)
+      : Math.min(vh - 8 - Math.min(menuH, spaceBelow), rect.bottom + gap);
+
+    const menuW = Math.max(menu.offsetWidth || minW, minW);
+    const left = Math.max(8, Math.min(rect.left, vw - menuW - 8));
+    menu.style.top = `${Math.round(top)}px`;
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.maxHeight = `${Math.max(110, Math.min(260, openUp ? spaceAbove : spaceBelow))}px`;
+  };
+
+  const closeMenu = (restoreFocus = false) => {
+    if (!menu) return;
+    menu.remove();
+    menu = null;
+    focusedIdx = -1;
+    btn.setAttribute("aria-expanded", "false");
+    if (activeCustomSelect && activeCustomSelect.sel === sel) {
+      activeCustomSelect = null;
+    }
+    if (restoreFocus && !btn.disabled) btn.focus();
+  };
+
+  const openMenu = () => {
+    if (btn.disabled) return;
+    if (activeCustomSelect && activeCustomSelect.sel === sel) {
+      closeMenu(false);
+      return;
+    }
+    closeActiveCustomSelect();
+    focusedIdx = sel.selectedIndex;
+    menu = document.createElement("div");
+    menu.className = "cselect-menu";
+    menu.setAttribute("role", "listbox");
+    document.body.appendChild(menu);
+    btn.setAttribute("aria-expanded", "true");
+    renderMenuOptions();
+    positionMenu();
+    activeCustomSelect = { sel, btn, menu, close: () => closeMenu(false) };
+  };
+
+  btn.addEventListener("click", (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    openMenu();
+  });
+
+  btn.addEventListener("keydown", (e) => {
+    if (["Enter", " ", "ArrowDown", "ArrowUp"].includes(e.key)) {
+      e.preventDefault();
+      if (!menu) {
+        openMenu();
+        return;
+      }
+      if (e.key === "ArrowDown") {
+        updateFocusedOption((focusedIdx < 0 ? 0 : focusedIdx + 1));
+      } else if (e.key === "ArrowUp") {
+        updateFocusedOption((focusedIdx < 0 ? 0 : focusedIdx - 1));
+      } else if (e.key === "Enter" || e.key === " ") {
+        const opts = menu.querySelectorAll(".cselect-opt");
+        if (focusedIdx >= 0 && opts[focusedIdx]) opts[focusedIdx].click();
+      }
+    } else if (e.key === "Tab" && menu) {
+      closeMenu(false);
+    }
+  });
+
+  // 将对原生 select.value / selectedIndex 的读写同步到视觉按钮
+  const valueDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value");
+  if (valueDesc && valueDesc.get && valueDesc.set) {
+    Object.defineProperty(sel, "value", {
+      configurable: true,
+      get() {
+        return valueDesc.get.call(this);
+      },
+      set(val) {
+        valueDesc.set.call(this, val);
+        syncState();
+      },
+    });
+  }
+  const idxDesc = Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "selectedIndex");
+  if (idxDesc && idxDesc.get && idxDesc.set) {
+    Object.defineProperty(sel, "selectedIndex", {
+      configurable: true,
+      get() {
+        return idxDesc.get.call(this);
+      },
+      set(val) {
+        idxDesc.set.call(this, val);
+        syncState();
+      },
+    });
+  }
+
+  sel.addEventListener("change", syncState);
+  sel.addEventListener("focus", () => {
+    if (!btn.disabled) btn.focus();
+  });
+
+  const observer = new MutationObserver(() => syncState());
+  observer.observe(sel, {
+    childList: true,
+    subtree: true,
+    characterData: true,
+    attributes: true,
+    attributeFilter: ["disabled"],
+  });
+
+  syncState();
+}
+
+function initCustomSelects() {
+  document.querySelectorAll("select").forEach(enhanceSelect);
+  document.addEventListener("pointerdown", (e) => {
+    if (!activeCustomSelect) return;
+    const { menu, btn } = activeCustomSelect;
+    if (menu.contains(e.target) || btn.contains(e.target)) return;
+    closeActiveCustomSelect();
+  });
+  window.addEventListener(
+    "scroll",
+    (e) => {
+      if (!activeCustomSelect) return;
+      if (e.target === activeCustomSelect.menu || activeCustomSelect.menu.contains(e.target)) return;
+      closeActiveCustomSelect();
+    },
+    true
+  );
+  window.addEventListener("resize", () => closeActiveCustomSelect());
 }
 
 /* ==================== 事件绑定 ==================== */
 
 document.addEventListener("DOMContentLoaded", async () => {
+  initCustomSelects();
+  setHeaderActionsSyncing(true);
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.addEventListener("click", () => switchTab(btn.dataset.tab));
   });
+  try {
+    const lastTab = localStorage.getItem(LS_LAST_TAB);
+    if (lastTab && document.getElementById(`tab-${lastTab}`)) switchTab(lastTab);
+  } catch {}
 
   document.getElementById("btn-theme-toggle").addEventListener("click", toggleTheme);
   document.getElementById("btn-global-refresh").addEventListener("click", () => refreshOverview(true, false));
 
+  // 自动刷新（默认开启）
+  const autoChk = document.getElementById("chk-auto-refresh");
+  let autoOn = true;
+  try {
+    autoOn = localStorage.getItem(LS_AUTO_REFRESH) !== "0";
+  } catch {}
+  autoChk.checked = autoOn;
+  autoChk.addEventListener("change", () => setupAutoRefresh(autoChk.checked));
+  setupAutoRefresh(autoOn);
+  document.addEventListener("visibilitychange", () => {
+    if (!document.hidden && autoChk.checked && globalState.lastRefreshAt) {
+      if (Date.now() - globalState.lastRefreshAt.getTime() > AUTO_REFRESH_MS) refreshOverview(false, false);
+    }
+  });
+
+  // 通用确认 / 输入弹窗
+  document.getElementById("confirm-ok").addEventListener("click", () => confirmResolver && confirmResolver(true));
+  document.getElementById("confirm-cancel").addEventListener("click", () => confirmResolver && confirmResolver(false));
+  document.getElementById("prompt-ok").addEventListener("click", () => {
+    if (promptResolver) promptResolver(document.getElementById("prompt-input").value);
+  });
+  document.getElementById("prompt-cancel").addEventListener("click", () => promptResolver && promptResolver(null));
+  document.getElementById("prompt-input").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && promptResolver) {
+      e.preventDefault();
+      promptResolver(e.target.value);
+    }
+  });
+
+  // 点击遮罩关闭弹窗
+  document.querySelectorAll(".modal").forEach((modal) => {
+    modal.addEventListener("mousedown", (e) => {
+      if (e.target !== modal) return;
+      if (modal.id === "modal-confirm") return confirmResolver && confirmResolver(false);
+      if (modal.id === "modal-prompt") return promptResolver && promptResolver(null);
+      closeModals();
+    });
+  });
+
+  // 全局快捷键
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (closeActiveCustomSelect()) {
+        e.preventDefault();
+        return;
+      }
+      if (confirmResolver) return confirmResolver(false);
+      if (promptResolver) return promptResolver(null);
+      if (anyModalOpen()) return closeModals();
+    }
+    if (e.key === "F5") {
+      e.preventDefault();
+      refreshOverview(true, false);
+      return;
+    }
+    if (e.altKey && !e.ctrlKey && ["1", "2", "3", "4"].includes(e.key) && !anyModalOpen()) {
+      e.preventDefault();
+      switchTab(["runtimes", "console", "setup", "accounts"][Number(e.key) - 1]);
+    }
+  });
+
   const sessionNameInput = document.getElementById("new-session-name");
   const gpuSelect = document.getElementById("new-gpu");
+  const runtimeTypeSelect = document.getElementById("new-runtime-type");
+  const runtimeVersionSelect = document.getElementById("new-runtime-version");
   const a100OnlyGroup = document.getElementById("new-a100-only-group");
   const avoid40gCheckbox = document.getElementById("new-avoid-a100-40g");
+  const highMemCheckbox = document.getElementById("new-high-mem");
+  const highMemLabel = document.getElementById("new-high-mem-label");
+  const highMemHint = document.getElementById("new-high-mem-hint");
+  const autoMountCheckbox = document.getElementById("new-auto-mount-drive");
+  const notifyCheckbox = document.getElementById("new-notify-on-success");
+  const gpuPicker = document.getElementById("gpu-picker");
+  const gpuEligibilityHint = document.getElementById("gpu-eligibility-hint");
+  let userPreferredHighMem = false;
+
+  const ACCELERATOR_META = {
+    L4: { name: "L4", vram: "24GB VRAM", kind: "gpu" },
+    T4: { name: "T4", vram: "16GB VRAM", kind: "gpu" },
+    G4: { name: "G4", vram: "96GB RTX PRO 6000", kind: "gpu" },
+    A100: { name: "A100", vram: "40GB / 80GB", kind: "gpu" },
+    H100: { name: "H100", vram: "80GB VRAM", kind: "gpu" },
+    V6E1: { name: "V6E1", vram: "TPU v6e-1", kind: "tpu" },
+    V5E1: { name: "V5E1", vram: "TPU v5e-1", kind: "tpu" },
+    CPU: { name: "CPU", vram: "免费 · 0 CCU/h", kind: "cpu" },
+  };
+  const DEFAULT_ORDER = ["L4", "T4", "G4", "A100", "H100", "V6E1", "V5E1", "CPU"];
+
+  function buildEligibleAcceleratorList(usage) {
+    if (!usage || !Array.isArray(usage.eligible_gpus)) {
+      return ["L4", "T4", "G4", "A100", "H100", "CPU"].map((code) => ({
+        code,
+        ...ACCELERATOR_META[code],
+      }));
+    }
+    const eligibleGpuSet = new Set(usage.eligible_gpus.map((x) => String(x).toUpperCase()));
+    const eligibleTpuSet = new Set((usage.eligible_tpus || []).map((x) => String(x).toUpperCase()));
+    const combined = new Set([...eligibleGpuSet, ...eligibleTpuSet, "CPU"]);
+    const ordered = [];
+    for (const code of DEFAULT_ORDER) {
+      if (combined.has(code)) {
+        ordered.push({ code, ...ACCELERATOR_META[code] });
+        combined.delete(code);
+      }
+    }
+    for (const extra of combined) {
+      const isTpu = eligibleTpuSet.has(extra) || extra.startsWith("V");
+      ordered.push({
+        code: extra,
+        name: extra,
+        vram: isTpu ? "TPU 加速器" : "GPU 加速器",
+        kind: isTpu ? "tpu" : "gpu",
+      });
+    }
+    return ordered;
+  }
+
+  function renderHardwareOptionsFromOverview() {
+    const usage = globalState.overview?.usage || null;
+    const activeAcc = (globalState.overview?.accounts || []).find((a) => a.active);
+    const items = buildEligibleAcceleratorList(usage);
+    const prev = gpuSelect.value;
+
+    gpuSelect.innerHTML = items
+      .map((item) => `<option value="${escapeHtml(item.code)}" data-kind="${escapeHtml(item.kind)}">${escapeHtml(item.name)} · ${escapeHtml(item.vram)}</option>`)
+      .join("");
+    gpuPicker.innerHTML = items
+      .map(
+        (item) =>
+          `<button type="button" class="gpu-opt" data-gpu="${escapeHtml(item.code)}" data-kind="${escapeHtml(item.kind)}"><span class="gpu-name">${escapeHtml(item.name)}</span><span class="gpu-vram">${escapeHtml(item.vram)}</span></button>`
+      )
+      .join("");
+
+    if (items.some((i) => i.code === prev)) {
+      gpuSelect.value = prev;
+    } else if (items.length) {
+      gpuSelect.value = items[0].code;
+    }
+
+    if (gpuEligibilityHint) {
+      if (usage && Array.isArray(usage.eligible_gpus)) {
+        const who = activeAcc?.name ? `账号 ${activeAcc.name}` : "当前账号";
+        const excluded = (usage.ineligible_gpus || []).filter(Boolean);
+        gpuEligibilityHint.textContent = excluded.length
+          ? `${who}可用（已隐藏不可用: ${excluded.join(" / ")}）`
+          : `已按${who}权限过滤`;
+      } else {
+        gpuEligibilityHint.textContent = "";
+      }
+    }
+
+    const rtOpts = globalState.overview?.runtime_options;
+    if (rtOpts) {
+      if (runtimeTypeSelect && Array.isArray(rtOpts.runtime_types) && rtOpts.runtime_types.length) {
+        const prevType = runtimeTypeSelect.value || "python3";
+        runtimeTypeSelect.innerHTML = rtOpts.runtime_types
+          .map((o) => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`)
+          .join("");
+        runtimeTypeSelect.value = rtOpts.runtime_types.some((o) => o.value === prevType) ? prevType : rtOpts.runtime_types[0].value;
+      }
+      if (runtimeVersionSelect && Array.isArray(rtOpts.runtime_versions) && rtOpts.runtime_versions.length) {
+        const prevVer = runtimeVersionSelect.value ?? "";
+        runtimeVersionSelect.innerHTML = rtOpts.runtime_versions
+          .map((o) => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`)
+          .join("");
+        runtimeVersionSelect.value = rtOpts.runtime_versions.some((o) => o.value === prevVer) ? prevVer : "";
+      }
+    }
+
+    syncGpuPicker();
+  }
+  window.renderHardwareOptionsFromOverview = renderHardwareOptionsFromOverview;
 
   function randomShortCode(len = 4) {
     const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -885,7 +1702,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   function buildHardwareSessionName(hw, keepExistingSuffix = false) {
     const prefix = String(hw || "L4").trim().toUpperCase();
     const cur = sessionNameInput.value.trim();
-    const m = cur.match(/^(?:L4|T4|G4|A100|H100|CPU)-([A-Za-z0-9]{4})$/i);
+    const m = cur.match(/^[A-Z0-9_]+-([A-Za-z0-9]{4})$/i);
     if (keepExistingSuffix && m) {
       return `${prefix}-${m[1].toUpperCase()}`;
     }
@@ -897,6 +1714,46 @@ document.addEventListener("DOMContentLoaded", async () => {
     return `${prefix}-${randomShortCode(4)}`;
   }
 
+  function syncGpuPicker() {
+    gpuPicker.querySelectorAll(".gpu-opt").forEach((b) => {
+      b.classList.toggle("selected", b.dataset.gpu === gpuSelect.value);
+    });
+  }
+
+  function syncHighMemAvailability(gpuCode) {
+    const hw = String(gpuCode || "L4").toUpperCase();
+    const fixedSet = new Set(
+      (globalState.overview?.runtime_options?.high_mem_fixed_accelerators || ["L4", "G4", "H100", "V28", "V5E1", "V6E1"]).map(
+        (x) => String(x).toUpperCase()
+      )
+    );
+    const balance = globalState.overview?.usage?.balance_cu;
+    if (fixedSet.has(hw)) {
+      // 与 Colab 网页端 c_c()/e0c() 一致：固定单规格高内存硬件强制选中且不可取消
+      highMemCheckbox.checked = true;
+      highMemCheckbox.disabled = true;
+      highMemLabel.classList.add("is-disabled");
+      highMemHint.textContent = "（固定高内存规格）";
+    } else if (balance != null && balance <= 0) {
+      // 与 Colab 网页端 uU(subscription) 一致：无付费 CU 余额时无法选用高内存
+      highMemCheckbox.checked = false;
+      highMemCheckbox.disabled = true;
+      highMemLabel.classList.add("is-disabled");
+      highMemHint.textContent = "（需付费算力额度）";
+    } else {
+      highMemCheckbox.disabled = false;
+      highMemCheckbox.checked = userPreferredHighMem;
+      highMemLabel.classList.remove("is-disabled");
+      highMemHint.textContent = "";
+    }
+  }
+
+  highMemCheckbox.addEventListener("change", () => {
+    if (!highMemCheckbox.disabled) {
+      userPreferredHighMem = highMemCheckbox.checked;
+    }
+  });
+
   function syncNewRuntimeModalFields({ resetName = false, hardwareChanged = false } = {}) {
     const gpu = gpuSelect.value;
     const isA100 = gpu === "A100";
@@ -904,22 +1761,24 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (!isA100) {
       avoid40gCheckbox.checked = false;
     }
+    syncHighMemAvailability(gpu);
     if (resetName) {
       sessionNameInput.dataset.manual = "false";
       sessionNameInput.value = buildHardwareSessionName(gpu, false);
     } else if (hardwareChanged) {
       const cur = sessionNameInput.value.trim();
-      const isAutoFmt = /^(?:L4|T4|G4|A100|H100|CPU)-[A-Za-z0-9]{4}$/i.test(cur);
+      const isAutoFmt = /^[A-Z0-9_]+-[A-Za-z0-9]{4}$/i.test(cur);
       if (sessionNameInput.dataset.manual !== "true" || !cur || isAutoFmt) {
         sessionNameInput.dataset.manual = "false";
         sessionNameInput.value = buildHardwareSessionName(gpu, isAutoFmt);
       }
     }
+    syncGpuPicker();
   }
 
   sessionNameInput.addEventListener("input", () => {
     const cur = sessionNameInput.value.trim();
-    const isAutoFmt = /^(?:L4|T4|G4|A100|H100|CPU)-[A-Za-z0-9]{4}$/i.test(cur);
+    const isAutoFmt = /^[A-Z0-9_]+-[A-Za-z0-9]{4}$/i.test(cur);
     sessionNameInput.dataset.manual = cur && !isAutoFmt ? "true" : "false";
   });
 
@@ -927,46 +1786,57 @@ document.addEventListener("DOMContentLoaded", async () => {
     syncNewRuntimeModalFields({ hardwareChanged: true });
   });
 
-  document.getElementById("btn-open-new-modal").addEventListener("click", () => {
-    syncNewRuntimeModalFields({ resetName: true });
-    document.getElementById("modal-new").classList.remove("hidden");
+  gpuPicker.addEventListener("click", (e) => {
+    const opt = e.target.closest(".gpu-opt");
+    if (!opt || opt.dataset.gpu === gpuSelect.value) return;
+    gpuSelect.value = opt.dataset.gpu;
+    gpuSelect.dispatchEvent(new Event("change"));
   });
 
-  const notifyToggleBtn = document.getElementById("btn-toggle-notify");
-  notifyToggleBtn.addEventListener("click", () => {
-    const enabled = notifyToggleBtn.dataset.enabled === "true";
-    const next = !enabled;
-    notifyToggleBtn.dataset.enabled = next ? "true" : "false";
-    notifyToggleBtn.className = `btn btn-sm ${next ? "btn-accent" : "btn-secondary"}`;
-    notifyToggleBtn.textContent = next ? "🔔 创建成功后提醒我：已开启" : "🔕 创建成功后提醒我：已关闭";
+  document.getElementById("btn-open-new-modal").addEventListener("click", () => {
+    renderHardwareOptionsFromOverview();
+    syncNewRuntimeModalFields({ resetName: true });
+    openModal("modal-new");
   });
 
   document.getElementById("btn-confirm-new").addEventListener("click", async () => {
-    const gpu = gpuSelect.value;
-    const session_name = sessionNameInput.value.trim() || buildHardwareSessionName(gpu, false);
-    const high_mem = document.getElementById("new-high-mem").checked;
+    const hwCode = gpuSelect.value;
+    const selectedOpt = gpuSelect.options[gpuSelect.selectedIndex];
+    const hwKind = selectedOpt?.dataset?.kind || ACCELERATOR_META[hwCode]?.kind || "gpu";
+    const gpu = hwKind === "tpu" ? null : hwCode;
+    const tpu = hwKind === "tpu" ? hwCode : null;
+    const runtime_type = runtimeTypeSelect ? runtimeTypeSelect.value : "python3";
+    const runtime_version = runtimeVersionSelect ? runtimeVersionSelect.value : "";
+    const session_name = sessionNameInput.value.trim() || buildHardwareSessionName(hwCode, false);
+    const high_mem = !highMemCheckbox.disabled && highMemCheckbox.checked;
     const max_retries = Math.min(999, Math.max(1, Math.round(Number(document.getElementById("new-max-retries").value) || 3)));
     const retry_delay_sec = Math.min(600, Math.max(1, Math.round(Number(document.getElementById("new-retry-delay").value) || 5)));
-    const avoid_40g = gpu === "A100" && avoid40gCheckbox.checked;
+    const avoid_40g = hwCode === "A100" && avoid40gCheckbox.checked;
     const min_vram_gb = avoid_40g ? 50 : 0;
     const mismatch_action = document.getElementById("new-mismatch-action").value;
-    const notify_on_success = notifyToggleBtn.dataset.enabled === "true";
+    const auto_mount_drive = Boolean(autoMountCheckbox?.checked);
+    const notify_on_success = Boolean(notifyCheckbox?.checked);
 
     closeModals();
     try {
       const prov = await api("/api/runtimes/create", "POST", {
         session_name,
         gpu,
+        tpu,
         high_mem,
+        runtime_type,
+        runtime_version,
         max_retries,
         retry_delay_sec,
         min_vram_gb,
         avoid_40g,
+        auto_mount_drive,
         mismatch_action,
         notify_on_success,
       });
       renderProvisionBox(prov);
-      toast(`已开始申请 ${gpu} 运行时 [${session_name}]`);
+      switchTab("runtimes");
+      toast(`已开始申请 ${hwCode} 运行时 [${session_name}]`, "info");
       if (globalState.provisionPollTimer) clearInterval(globalState.provisionPollTimer);
       globalState.provisionPollTimer = setInterval(pollProvisionStatus, 1500);
     } catch (err) {
@@ -974,12 +1844,23 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
+  // 端口转发弹窗：常用端口快捷填充
+  document.querySelectorAll("#modal-forward .quick-ports [data-port]").forEach((b) => {
+    b.addEventListener("click", () => {
+      const port = Number(b.dataset.port);
+      document.getElementById("fw-remote-port").value = port;
+      document.getElementById("fw-local-port").value = port + 10000 <= 65535 ? port + 10000 : port;
+    });
+  });
+
   document.getElementById("btn-confirm-forward").addEventListener("click", async () => {
     const session_name = document.getElementById("fw-session-name").value;
     const remote_port = Number(document.getElementById("fw-remote-port").value);
     const local_port = Number(document.getElementById("fw-local-port").value);
+    const valid = (p) => Number.isInteger(p) && p >= 1 && p <= 65535;
+    if (!valid(remote_port) || !valid(local_port)) return toast("端口号需为 1 – 65535 之间的整数", "warn");
     closeModals();
-    toast(`正在建立本地转发 127.0.0.1:${local_port} -> ${session_name}:${remote_port}...`);
+    toast(`正在建立本地转发 127.0.0.1:${local_port} -> ${session_name}:${remote_port}...`, "info");
     try {
       await api("/api/forwards/start", "POST", { session_name, remote_port, local_port });
       toast(`端口转发就绪: http://127.0.0.1:${local_port}`);
@@ -989,15 +1870,24 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
 
-  document.getElementById("btn-unassign-all").addEventListener("click", async () => {
-    if (!confirm("确定要强制释放服务端所有活跃 Colab 实例吗？")) return;
-    try {
-      const res = await api("/api/runtimes/unassign-all", "POST");
-      toast(`清场完成：共释放 ${res.count} 个实例，当前消耗 ${res.usage?.usage_rate_hr ?? 0}/hr`);
-      await refreshOverview();
-    } catch (err) {
-      toast(`清场失败: ${err.message}`, "err");
-    }
+  document.getElementById("btn-unassign-all").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const ok = await confirmDialog({
+      title: "销毁所有实例",
+      message: "确定要强制销毁服务端所有活跃 Colab 实例吗？\n包括本工具纳管与网页端创建的全部实例。",
+      okText: "全部销毁",
+      danger: true,
+    });
+    if (!ok) return;
+    await withBusy(btn, async () => {
+      try {
+        const res = await api("/api/runtimes/unassign-all", "POST");
+        toast(`已销毁全部 ${res.count} 个实例，当前消耗 ${res.usage?.usage_rate_hr ?? 0}/hr`);
+        await refreshOverview();
+      } catch (err) {
+        toast(`销毁所有实例失败: ${err.message}`, "err");
+      }
+    });
   });
 
   // 一键指令管理事件
@@ -1008,7 +1898,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btn-preset-import").addEventListener("click", () => {
     document.getElementById("preset-import-text").value = "";
     document.getElementById("preset-import-file").value = "";
-    document.getElementById("modal-preset-import").classList.remove("hidden");
+    openModal("modal-preset-import");
   });
   document.getElementById("preset-import-file").addEventListener("change", async (e) => {
     const file = e.target.files?.[0];
@@ -1019,16 +1909,24 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // 控制台按钮
   document.getElementById("btn-exec-sync").addEventListener("click", runConsoleSync);
-  document.getElementById("btn-tail-log").addEventListener("click", () => tailRemoteLog(false));
-  document.getElementById("chk-auto-tail").addEventListener("change", (e) => {
-    if (globalState.tailPollTimer) {
-      clearInterval(globalState.tailPollTimer);
-      globalState.tailPollTimer = null;
+  document.getElementById("console-code").addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
+      e.preventDefault();
+      runConsoleSync();
+    } else if (e.key === "Tab" && !e.shiftKey) {
+      // 编辑器内 Tab 插入缩进
+      e.preventDefault();
+      const ta = e.target;
+      const s = ta.selectionStart;
+      ta.setRangeText("    ", s, ta.selectionEnd, "end");
     }
-    if (e.target.checked) {
-      tailRemoteLog(false);
-      globalState.tailPollTimer = setInterval(() => tailRemoteLog(true), 5000);
-    }
+  });
+  document.getElementById("btn-copy-output").addEventListener("click", () => {
+    copyText(document.getElementById("console-output").textContent || "");
+  });
+  document.getElementById("btn-clear-output").addEventListener("click", () => {
+    document.getElementById("console-output").textContent = "";
+    setConsoleStatus("", "空闲");
   });
   document.getElementById("btn-open-detected-tunnel").addEventListener("click", () => {
     if (globalState.detectedTunnelUrl) window.open(globalState.detectedTunnelUrl, "_blank");
@@ -1038,61 +1936,102 @@ document.addEventListener("DOMContentLoaded", async () => {
   });
 
   // 环境向导按钮
-  document.getElementById("btn-recheck-env").addEventListener("click", () => refreshOverview(true, true));
-  document.getElementById("btn-check-cli-update").addEventListener("click", async () => {
-    try {
-      const env = await api("/api/env?check_update=true");
-      document.getElementById("update-check-result").textContent = env.update_status || "已是最新版本";
-      toast("版本检查完成");
-    } catch (err) {
-      toast(err.message, "err");
-    }
-  });
+  document.getElementById("btn-recheck-env").addEventListener("click", (e) =>
+    withBusy(e.currentTarget, () => refreshOverview(true, true))
+  );
+  document.getElementById("btn-check-cli-update").addEventListener("click", (e) =>
+    withBusy(e.currentTarget, async () => {
+      try {
+        const env = await api("/api/env?check_update=true");
+        document.getElementById("update-check-result").textContent = env.update_status || "已是最新版本";
+        toast("版本检查完成");
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    })
+  );
   document.getElementById("btn-install-cli").addEventListener("click", startInstallCli);
-  document.getElementById("btn-gen-ssh-key").addEventListener("click", async () => {
-    try {
-      const res = await api("/api/env/ssh-keygen", "POST");
-      toast(res.message);
-      await refreshOverview(false, true);
-    } catch (err) {
-      toast(err.message, "err");
-    }
-  });
+  document.getElementById("btn-gen-ssh-key").addEventListener("click", (e) =>
+    withBusy(e.currentTarget, async () => {
+      try {
+        const res = await api("/api/env/ssh-keygen", "POST");
+        toast(res.message);
+        await refreshOverview(false, true);
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    })
+  );
   document.getElementById("btn-add-account").addEventListener("click", async () => {
-    const name = prompt("请输入新账号别名（例如 work 或 personal）：");
-    if (!name) return;
+    const name = await promptDialog({
+      title: "添加新 Google 账号",
+      label: "账号别名",
+      placeholder: "例如 work 或 personal",
+      okText: "下一步：授权",
+    });
+    if (!name || !name.trim()) return;
     try {
       await api("/api/env/account-login", "POST", { account_name: name.trim(), is_new: true });
-      toast(`已打开终端窗口引导添加账号 [${name.trim()}]`);
+      toast(`已打开终端窗口引导添加账号 [${name.trim()}]`, "info");
     } catch (err) {
       toast(err.message, "err");
     }
   });
 
   // 设置保存
-  document.getElementById("btn-save-settings").addEventListener("click", async () => {
-    const closeSel = document.getElementById("set-close-action");
-    const close_action = closeSel ? closeSel.value : "ask";
-    const authSel = document.getElementById("set-browser-authuser");
-    const browser_authuser = authSel ? authSel.value : "";
-    try {
-      await api("/api/settings", "POST", {
-        updates: {
-          colab_exe: document.getElementById("set-colab-exe").value.trim(),
-          proxy_url: document.getElementById("set-proxy-url").value.trim(),
-          keepalive_interval_sec: Number(document.getElementById("set-ka-interval").value) || 600,
-          close_action,
-          browser_authuser,
-        },
-      });
-      toast("配置已保存");
-      await loadSettingsUI();
-      await refreshOverview(false, true);
-    } catch (err) {
-      toast(`保存失败: ${err.message}`, "err");
-    }
-  });
+  document.getElementById("btn-save-settings").addEventListener("click", (e) =>
+    withBusy(e.currentTarget, async () => {
+      const closeSel = document.getElementById("set-close-action");
+      const close_action = closeSel ? closeSel.value : "ask";
+      const authSel = document.getElementById("set-browser-authuser");
+      const browser_authuser = authSel ? authSel.value : "";
+      try {
+        await api("/api/settings", "POST", {
+          updates: {
+            colab_exe: document.getElementById("set-colab-exe").value.trim(),
+            proxy_url: document.getElementById("set-proxy-url").value.trim(),
+            keepalive_interval_sec: Number(document.getElementById("set-ka-interval").value) || 600,
+            close_action,
+            browser_authuser,
+          },
+        });
+        toast("配置已保存");
+        await loadSettingsUI();
+        await refreshOverview(false, true);
+      } catch (err) {
+        toast(`保存失败: ${err.message}`, "err");
+      }
+    })
+  );
 
-  await loadSettingsUI();
+  // 关闭确认应用内弹窗
+  window.openCloseConfirmModal = () => {
+    const chk = document.getElementById("close-remember-choice");
+    if (chk) chk.checked = false;
+    openModal("modal-close-confirm");
+  };
+
+  async function submitCloseWindowAction(action) {
+    const remember = Boolean(document.getElementById("close-remember-choice")?.checked);
+    closeModals();
+    try {
+      await api("/api/app/window-action", "POST", { action, remember });
+      if (remember) {
+        const closeSel = document.getElementById("set-close-action");
+        if (closeSel) closeSel.value = action;
+      }
+    } catch (err) {
+      toast(`窗口操作失败: ${err.message}`, "err");
+    }
+  }
+
+  document.getElementById("btn-close-tray").addEventListener("click", () => submitCloseWindowAction("tray"));
+  document.getElementById("btn-close-exit").addEventListener("click", () => submitCloseWindowAction("exit"));
+
+  try {
+    await loadSettingsUI();
+  } catch (err) {
+    toast(`加载设置失败: ${err.message}`, "err");
+  }
   await refreshOverview(false, false);
 });

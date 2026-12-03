@@ -134,9 +134,13 @@ def test_removed_endpoints_return_404():
     res_adopt = client.post("/api/runtimes/adopt", json={"session_name": "x", "endpoint": "e"})
     res_comfy = client.post("/api/comfy/sync-url", json={"url": "http://127.0.0.1:8188"})
     res_test_notify = client.post("/api/runtimes/test-notify")
+    res_bg = client.post("/api/exec/background", json={"session_name": "x", "command": "ls"})
+    res_tail = client.post("/api/exec/tail", json={"session_name": "x"})
     assert res_adopt.status_code == 404
     assert res_comfy.status_code == 404
     assert res_test_notify.status_code == 404
+    assert res_bg.status_code == 404
+    assert res_tail.status_code == 404
 
 
 def test_windows_notification_has_default_sound():
@@ -281,8 +285,42 @@ def test_frontend_removed_comfy_and_adopt_and_supports_light_theme():
     assert "set-browser-authuser" in html
     assert "set-theme" not in html and "set-theme" not in js
     assert "btn-login-default" not in html and "btn-login-default" not in js
-    assert "登录 Google 账号" not in html
+    assert ">登录 Google 账号<" not in html
+    assert "missing-account-banner" in html
+    assert "运行时管理" in html
+    assert "运行时与直连" not in html
+    assert "applyAuthLockState" in js
+    assert "didAutoRouteUnauth" in js
+    assert "gpu-eligibility-hint" in html
+    assert "buildEligibleAcceleratorList" in js
+    assert "--term-bg: #f8fafc" in css
+    assert "--term-head: #eef2f7" in css
+    assert "--term-text: #1e293b" in css
     assert "toggleMountDrive" in js
+    assert "modal-close-confirm" in html
+    assert "openCloseConfirmModal" in js
+    assert "favicon.ico" in html and "favicon.svg" in html
+    assert "new-auto-mount-drive" in html and "new-auto-mount-drive" in js
+    assert "new-notify-on-success" in html and "new-notify-on-success" in js
+    assert "new-runtime-type" in html and "new-runtime-version" in html
+    assert "switch-row" not in html
+    assert "自动挂载云盘" in html
+    assert "销毁所有实例" in html and "销毁所有实例" in js
+    assert "幽灵实例清零" not in html and "幽灵实例清零" not in js
+    assert "btn-tail-log" not in html and "btn-tail-log" not in js
+    assert "console-log-path" not in html and "console-log-path" not in js
+    assert "chk-auto-tail" not in html and "chk-auto-tail" not in js
+    assert "syncHighMemAvailability" in js
+    assert "销毁实例" in js
+    assert ">停止计费<" not in js
+    assert "网页直连</button>" not in js
+    assert "复制直连 URL</button>" not in js
+    assert "flex-wrap: nowrap" in css
+    assert "color-scheme: light" in css
+    run_py = (PROJECT_ROOT / "run.py").read_text(encoding="utf-8")
+    assert "openCloseConfirmModal" in run_py
+    assert 'icon=str(ico_path)' in run_py
+    assert "0x00041023" not in run_py
     assert "云盘：已挂载" in js
     assert "心跳：已开启" in js
     assert "心跳：已关闭" in js
@@ -290,6 +328,84 @@ def test_frontend_removed_comfy_and_adopt_and_supports_light_theme():
     assert "toggleTheme" in js
     assert "confirmImportPresets" in js
     assert "removeAccount" in js
+
+
+def test_fetch_web_runtime_options_parses_html_and_fallbacks():
+    fake_html = r'var flags = "{\x22runtime_version_names\x22: \x5b\x222026.11\x22, \x222026.07\x22\x5d}";'
+
+    class FakeResp:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            return False
+
+        def read(self):
+            return fake_html.encode("utf-8")
+
+    colab_bridge._WEB_OPTS_CACHE = None
+    with patch("backend.colab_bridge.urllib.request.urlopen", return_value=FakeResp()):
+        opts = colab_bridge.fetch_web_runtime_options(force=True)
+    assert [v["value"] for v in opts["runtime_versions"]] == ["", "2026.11", "2026.07"]
+    assert [t["value"] for t in opts["runtime_types"]] == ["python3", "ir", "julia"]
+    assert "L4" in opts["high_mem_fixed_accelerators"]
+    assert "A100" in opts["high_mem_selectable_accelerators"]
+
+
+def test_get_usage_extracts_eligible_accelerators_and_fallback():
+    mock_payload = {
+        "currentBalance": 120.5,
+        "consumptionRateHourly": 5.32,
+        "assignmentsCount": 1,
+        "eligibleGpus": ["L4", "T4", "A100"],
+        "ineligibleGpus": ["H100", "G4"],
+        "eligibleTpus": ["V5E1"],
+    }
+    with patch("backend.colab_bridge._run_uv_colab_python", return_value=mock_payload):
+        res = colab_bridge.get_usage()
+    assert res["balance_cu"] == 120.5
+    assert res["usage_rate_hr"] == 5.32
+    assert res["active_assignments"] == 1
+    assert res["eligible_gpus"] == ["L4", "T4", "A100"]
+    assert res["ineligible_gpus"] == ["H100", "G4"]
+    assert res["eligible_tpus"] == ["V5E1"]
+
+    # 回落到 CLI 输出时依然稳定返回
+    cli_text = "Current balance: 88.00 compute units\nUsage rate: 0.00/hr\nActive assignments: 0"
+    with (
+        patch("backend.colab_bridge._run_uv_colab_python", side_effect=RuntimeError("no uv")),
+        patch("backend.colab_bridge._run_colab", return_value=(0, cli_text, "")),
+    ):
+        fb = colab_bridge.get_usage()
+    assert fb["balance_cu"] == 88.0
+    assert fb["eligible_gpus"] is None
+
+
+def test_window_action_and_lightning_icons(tmp_path: Path, monkeypatch):
+    from backend import app_icon, server
+
+    cfg_path = tmp_path / "config.json"
+    monkeypatch.setattr(settings, "CONFIG_PATH", cfg_path)
+
+    ico, svg = app_icon.ensure_app_icons()
+    assert ico.is_file() and ico.stat().st_size > 1000
+    assert svg.is_file() and "M13 2 3 14h9l-1 8 10-12h-9l1-8z" in svg.read_text(encoding="utf-8")
+
+    actions = []
+    server.set_window_action_handler(lambda act: actions.append(act))
+    try:
+        client = TestClient(app)
+        resp = client.post("/api/app/window-action", json={"action": "tray", "remember": True})
+        assert resp.status_code == 200
+        assert resp.json()["data"]["action"] == "tray"
+        assert settings.load_config()["close_action"] == "tray"
+        for _ in range(30):
+            if actions:
+                break
+            time.sleep(0.02)
+        assert actions == ["tray"]
+    finally:
+        server.set_window_action_handler(None)
 
 
 def test_provisioner_retry_and_mismatch_release():
@@ -407,3 +523,96 @@ def test_a100_avoid_40g_rejects_40gb_and_accepts_80gb():
     assert final_state["result"]["probed_vram_gb"] == 80.0
     mock_stop.assert_called_once_with("A100-ABCD")
     mock_notify.assert_called_once()
+
+
+def test_provisioner_auto_mount_drive_only_on_accepted_runtime():
+    call_count = 0
+
+    def fake_create(session_name, gpu="L4", high_mem=False, tpu=None):
+        nonlocal call_count
+        call_count += 1
+        return {"created": True, "session_name": session_name, "output": f"ok-{call_count}"}
+
+    def fake_list():
+        hw = "Tesla T4" if call_count == 1 else "NVIDIA L4"
+        return [
+            {
+                "session_name": "L4-ABCD",
+                "endpoint": f"m-s-{call_count}",
+                "hardware": hw,
+                "shape": "High-RAM",
+                "variant": "GPU",
+                "status": "ONLINE",
+            }
+        ]
+
+    mgr = provisioner.ProvisionTaskManager()
+    with (
+        patch("backend.provisioner.colab_bridge.create_runtime", side_effect=fake_create),
+        patch("backend.provisioner.colab_bridge.stop_runtime") as mock_stop,
+        patch("backend.provisioner.colab_bridge.list_runtimes", side_effect=fake_list),
+        patch("backend.provisioner.colab_bridge.mount_drive", return_value={"mounted": True}) as mock_mount,
+        patch("backend.provisioner.notify_user_success") as mock_notify,
+        patch.object(mgr._cancel_event, "wait", return_value=False),
+    ):
+        mgr.start(
+            session_name="L4-ABCD",
+            gpu="L4",
+            high_mem=False,
+            max_retries=3,
+            retry_delay_sec=1,
+            mismatch_action="release_and_retry",
+            auto_mount_drive=True,
+            notify_on_success=True,
+        )
+        for _ in range(100):
+            st = mgr.snapshot()
+            if not st["running"] and st["status"] != "idle":
+                break
+            time.sleep(0.02)
+
+    final_state = mgr.snapshot()
+    assert final_state["status"] == "success"
+    assert final_state["result"]["drive_mounted"] is True
+    mock_stop.assert_called_once_with("L4-ABCD")
+    # 仅在第二次分配匹配成功后挂载一次，绝不在第一次非目标实例上触发挂载
+    mock_mount.assert_called_once_with("L4-ABCD")
+    mock_notify.assert_called_once()
+
+
+def test_list_accounts_filters_empty_default_placeholder(tmp_path: Path, monkeypatch):
+    sample_out = (
+        "* default        | email: -                          | colab: missing (oauth2)       | drive: missing            | sessions: 0\n"
+    )
+    with patch("backend.colab_bridge._run_colab", return_value=(0, sample_out, "")):
+        assert colab_bridge.list_accounts() == []
+
+    sample_real = (
+        "* default        | email: user@example.com           | colab: ready (oauth2)         | drive: missing            | sessions: 1\n"
+    )
+    with patch("backend.colab_bridge._run_colab", return_value=(0, sample_real, "")):
+        items = colab_bridge.list_accounts()
+        assert len(items) == 1
+        assert items[0]["email"] == "user@example.com"
+
+    # 离线账号检测也应过滤空白 default 占位
+    monkeypatch.setattr(env_setup, "COLAB_CONFIG_ROOT", tmp_path)
+    (tmp_path / "accounts.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "active": "default",
+                "accounts": {
+                    "default": {
+                        "email": None,
+                        "user_id": None,
+                        "auth_provider": "oauth2",
+                        "adc_credentials_file": None,
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok, _ = env_setup._check_accounts_offline()
+    assert ok is False

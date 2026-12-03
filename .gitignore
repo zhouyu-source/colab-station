@@ -1,0 +1,17 @@
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+
+# 打包与测试产物
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+
+# 运行日志
+*.log
+app.log

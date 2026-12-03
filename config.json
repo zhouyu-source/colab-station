@@ -4,6 +4,7 @@
   "keepalive_interval_sec": 600,
   "minimize_to_tray": true,
   "close_action": "ask",
+  "browser_authuser": "",
   "theme": "light",
   "preset_scripts": [
     {

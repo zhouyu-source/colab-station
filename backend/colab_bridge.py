@@ -9,6 +9,8 @@ import re
 import shutil
 import subprocess
 import threading
+import time
+import urllib.request
 import webbrowser
 from pathlib import Path
 from typing import Any
@@ -26,6 +28,10 @@ COLAB_CONFIG_ROOT = Path.home() / ".config" / "colab-cli"
 
 _DRIVE_LOCK = threading.Lock()
 _DRIVE_MOUNT_CACHE: dict[str, bool] = {}
+
+_WEB_OPTS_LOCK = threading.Lock()
+_WEB_OPTS_CACHE: tuple[float, dict[str, Any]] | None = None
+_DEFAULT_RUNTIME_VERSIONS = ["2026.10", "2026.07", "2026.04", "2026.01"]
 
 _ACCOUNT_LINE_RE = re.compile(
     r"^(?P<active>\*)?\s*(?P<name>[^\s|]+)\s*\|\s*email:\s*(?P<email>[^|]+?)\s*"
@@ -128,8 +134,24 @@ def sync_session_files(session_name: str | None = None, account: str | None = No
         acct_file.write_text(json.dumps(acct_data, indent=2), encoding="utf-8")
 
 
+def _is_empty_default_placeholder(item: dict[str, Any]) -> bool:
+    """判断是否为 colab-ext 删除最后一个账号后自动回填的空白 default 占位配置。"""
+    name = str(item.get("name") or "").strip().lower()
+    email = str(item.get("email") or "").strip()
+    colab_auth = str(item.get("colab_auth") or "").strip().lower()
+    drive_auth = str(item.get("drive_auth") or "").strip().lower()
+    sessions = str(item.get("sessions_summary") or "").strip()
+    return (
+        name == "default"
+        and (not email or email == "-")
+        and colab_auth.startswith("missing")
+        and drive_auth.startswith("missing")
+        and sessions in ("0", "")
+    )
+
+
 def list_accounts() -> list[dict[str, Any]]:
-    """解析 `colab account list` 输出。"""
+    """解析 `colab account list` 输出，并过滤未授权的空白 default 占位项。"""
     rc, out, err = _run_colab(["account", "list"], timeout=15)
     if rc != 0:
         raise RuntimeError(err or out or "获取账号列表失败")
@@ -140,16 +162,16 @@ def list_accounts() -> list[dict[str, Any]]:
             continue
         m = _ACCOUNT_LINE_RE.match(line)
         if m:
-            items.append(
-                {
-                    "active": bool(m.group("active")),
-                    "name": m.group("name").strip(),
-                    "email": m.group("email").strip(),
-                    "colab_auth": m.group("colab").strip(),
-                    "drive_auth": m.group("drive").strip(),
-                    "sessions_summary": m.group("sessions").strip(),
-                }
-            )
+            item = {
+                "active": bool(m.group("active")),
+                "name": m.group("name").strip(),
+                "email": m.group("email").strip(),
+                "colab_auth": m.group("colab").strip(),
+                "drive_auth": m.group("drive").strip(),
+                "sessions_summary": m.group("sessions").strip(),
+            }
+            if not _is_empty_default_placeholder(item):
+                items.append(item)
     return items
 
 
@@ -176,7 +198,38 @@ def remove_account(account_name: str, force: bool = True) -> dict[str, Any]:
 
 
 def get_usage() -> dict[str, Any]:
-    """解析 `colab usage` 输出，返回余额、每小时消耗与活跃 assignment 数。"""
+    """优先调用 Colab `/tun/m/ccu-info` 获取余额、消耗速率与账号实际可用硬件列表，失败时回落到 `colab usage`。"""
+    code = """
+import json
+from colab_cli.common import state
+data = state.client._issue_request(f"{state.client.colab_domain}/tun/m/ccu-info", schema=dict)
+print(json.dumps(data or {}))
+"""
+    try:
+        data = _run_uv_colab_python(code, timeout=20)
+        balance = float(data["currentBalance"]) if data.get("currentBalance") is not None else None
+        rate = float(data["consumptionRateHourly"]) if data.get("consumptionRateHourly") is not None else None
+        assignments = int(data["assignmentsCount"]) if data.get("assignmentsCount") is not None else None
+        eligible_gpus = [str(x).strip().upper() for x in (data.get("eligibleGpus") or []) if str(x).strip()]
+        ineligible_gpus = [str(x).strip().upper() for x in (data.get("ineligibleGpus") or []) if str(x).strip()]
+        eligible_tpus = [str(x).strip().upper() for x in (data.get("eligibleTpus") or []) if str(x).strip()]
+        raw_lines = [
+            f"Current balance: {balance:.2f} compute units" if balance is not None else "Current balance: --",
+            f"Usage rate: {rate:.2f}/hr" if rate is not None else "Usage rate: --",
+            f"Active assignments: {assignments}" if assignments is not None else "Active assignments: --",
+        ]
+        return {
+            "balance_cu": balance,
+            "usage_rate_hr": rate,
+            "active_assignments": assignments,
+            "eligible_gpus": eligible_gpus,
+            "ineligible_gpus": ineligible_gpus,
+            "eligible_tpus": eligible_tpus,
+            "raw": "\n".join(raw_lines),
+        }
+    except Exception:
+        pass
+
     rc, out, err = _run_colab(["usage"], timeout=20)
     if rc != 0:
         raise RuntimeError(err or out or "获取 CCU 用量失败")
@@ -198,6 +251,9 @@ def get_usage() -> dict[str, Any]:
         "balance_cu": balance,
         "usage_rate_hr": rate,
         "active_assignments": assignments,
+        "eligible_gpus": None,
+        "ineligible_gpus": [],
+        "eligible_tpus": None,
         "raw": out,
     }
 
@@ -236,16 +292,127 @@ def list_runtimes() -> list[dict[str, Any]]:
     return runtimes
 
 
+def fetch_web_runtime_options(force: bool = False) -> dict[str, Any]:
+    """从 Colab 网页端同步运行时版本列表与硬件高内存规则（带 10 分钟内存缓存，离线自动回落）。"""
+    global _WEB_OPTS_CACHE
+    now = time.time()
+    with _WEB_OPTS_LOCK:
+        if _WEB_OPTS_CACHE is not None and not force and (now - _WEB_OPTS_CACHE[0]) < 600:
+            return dict(_WEB_OPTS_CACHE[1])
+
+    versions: list[str] = list(_DEFAULT_RUNTIME_VERSIONS)
+    try:
+        env = build_subprocess_env()
+        proxy_url = env.get("HTTPS_PROXY") or env.get("HTTP_PROXY")
+        req = urllib.request.Request(
+            "https://colab.research.google.com/notebooks/empty.ipynb",
+            headers={"User-Agent": "Mozilla/5.0"},
+        )
+        if proxy_url:
+            opener = urllib.request.build_opener(
+                urllib.request.ProxyHandler({"http": proxy_url, "https": proxy_url})
+            )
+            resp = opener.open(req, timeout=8)
+        else:
+            resp = urllib.request.urlopen(req, timeout=8)
+        with resp:
+            html_text = resp.read().decode("utf-8", errors="ignore")
+        decoded = (
+            html_text.replace("\\x22", '"')
+            .replace("\\x5b", "[")
+            .replace("\\x5d", "]")
+        )
+        m = re.search(r'"runtime_version_names"\s*:\s*(\[[^\]]*\])', decoded)
+        if m:
+            parsed = json.loads(m.group(1))
+            if isinstance(parsed, list):
+                clean_vers = [str(v).strip() for v in parsed if str(v).strip()]
+                if clean_vers:
+                    versions = clean_vers
+    except Exception:
+        pass
+
+    result = {
+        "runtime_types": [
+            {"value": "python3", "label": "Python 3"},
+            {"value": "ir", "label": "R"},
+            {"value": "julia", "label": "Julia"},
+        ],
+        "runtime_versions": [
+            {"value": "", "label": "最新（推荐）"},
+            *[{"value": v, "label": v} for v in versions],
+        ],
+        "high_mem_fixed_accelerators": ["L4", "G4", "H100", "V28", "V5E1", "V6E1"],
+        "high_mem_selectable_accelerators": ["CPU", "T4", "A100"],
+    }
+    with _WEB_OPTS_LOCK:
+        _WEB_OPTS_CACHE = (now, result)
+    return dict(result)
+
+
 def create_runtime(
     session_name: str,
     gpu: str | None = "L4",
     high_mem: bool = False,
     tpu: str | None = None,
+    runtime_version: str = "",
 ) -> dict[str, Any]:
-    """创建新的 Colab 运行时，并自动双向同步 sessions.json。"""
+    """创建新的 Colab 运行时（支持指定 runtime_version_label），并自动双向同步 sessions.json。"""
     clean_name = re.sub(r"[^a-zA-Z0-9_.-]", "-", session_name.strip())
     if not clean_name:
         raise ValueError("会话名称不能为空")
+
+    clean_ver = str(runtime_version or "").strip()
+    if clean_ver:
+        code = f"""
+import json, uuid
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from colab_cli.common import state
+from colab_cli.client import resolve_runtime_options, PostAssignmentResponse, Shape
+from colab_cli.state import SessionState
+
+variant, accelerator, shape = resolve_runtime_options({gpu!r}, {tpu!r}, high_mem={bool(high_mem)!r})
+orig_build = state.client._build_assign_url
+def _patched_build(notebook_hash, v=None, acc=None, sh=None):
+    base = orig_build(notebook_hash, v, acc, sh)
+    parts = urlsplit(base)
+    qs = parse_qsl(parts.query, keep_blank_values=True)
+    qs.append(("runtime_version_label", {clean_ver!r}))
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, urlencode(qs), parts.fragment))
+
+state.client._build_assign_url = _patched_build
+res = state.client.assign(uuid.uuid4(), variant=variant, accelerator=accelerator, shape=shape)
+if isinstance(res, PostAssignmentResponse):
+    token = res.runtime_proxy_info.token
+    url = res.runtime_proxy_info.url
+    endpoint = res.endpoint
+    expires_at = res.runtime_proxy_info.expires_at()
+else:
+    token = res.runtime_proxy_info.token if hasattr(res, "runtime_proxy_info") else getattr(res, "runtime_proxy_token", "")
+    url = res.runtime_proxy_info.url if hasattr(res, "runtime_proxy_info") else ""
+    endpoint = res.endpoint
+    expires_at = res.runtime_proxy_info.expires_at() if hasattr(res, "runtime_proxy_info") else None
+
+s = SessionState(
+    name={clean_name!r},
+    token=token,
+    url=url,
+    endpoint=endpoint,
+    token_expires_at=expires_at,
+    variant=variant.value,
+    accelerator=accelerator.value,
+    machine_shape=(Shape.HIGH_RAM.name if shape == Shape.HIGH_RAM else Shape.STANDARD.name),
+)
+state.store.add(s)
+print(json.dumps({{"created": True, "endpoint": endpoint, "runtime_version": {clean_ver!r}}}))
+"""
+        res = _run_uv_colab_python(code, timeout=180)
+        sync_session_files(clean_name)
+        return {
+            "created": True,
+            "session_name": clean_name,
+            "output": f"created with runtime_version={clean_ver} ({res.get('endpoint', '')})",
+        }
 
     args = ["new", "-s", clean_name]
     if tpu and tpu.upper() != "NONE":
@@ -260,6 +427,45 @@ def create_runtime(
         raise RuntimeError(err or out or f"创建运行时 {clean_name} 失败")
     sync_session_files(clean_name)
     return {"created": True, "session_name": clean_name, "output": out}
+
+
+def switch_runtime_kernel(
+    session_name: str,
+    runtime_type: str = "python3",
+    runtime_version: str = "",
+) -> dict[str, Any]:
+    """为已创建的运行时切换到指定 Jupyter 内核类型（python3 / ir / julia）。"""
+    clean_type = str(runtime_type or "python3").strip()
+    if clean_type not in ("python3", "ir", "julia") or clean_type == "python3":
+        return {"switched": False, "runtime_type": "python3"}
+    code = f"""
+import json, requests
+from colab_cli.common import state
+
+s = state.get_session({session_name!r})
+api_url = s.url.rstrip("/") + "/api/kernels"
+if {str(runtime_version or "").strip()!r}:
+    api_url += "?backend_version=" + {str(runtime_version or "").strip()!r}
+resp = requests.post(
+    api_url,
+    json={{"name": {clean_type!r}}},
+    headers={{
+        "X-Colab-Runtime-Proxy-Token": s.token,
+        "X-Colab-Client-Agent": "colab-cli",
+    }},
+    timeout=30,
+)
+resp.raise_for_status()
+data = resp.json()
+kid = data.get("id")
+if kid:
+    s.kernel_id = kid
+    state.store.add(s)
+print(json.dumps({{"switched": True, "runtime_type": {clean_type!r}, "kernel_id": kid}}))
+"""
+    res = _run_uv_colab_python(code, timeout=40)
+    sync_session_files(session_name)
+    return res
 
 
 def stop_runtime(session_name: str) -> dict[str, Any]:

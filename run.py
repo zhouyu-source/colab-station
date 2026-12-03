@@ -41,8 +41,9 @@ _ensure_stdio()
 
 import uvicorn
 
+from backend.app_icon import build_lightning_icon_image, ensure_app_icons
 from backend.keepalive import keepalive_manager
-from backend.server import app
+from backend.server import app, set_window_action_handler
 from backend.settings import load_config
 from backend.tunnel_manager import tunnel_manager
 
@@ -105,17 +106,12 @@ def main() -> None:
                 time.sleep(0.5)
         else:
             import webview
-            from PIL import Image, ImageDraw
             import pystray
 
-            def _build_tray_icon_image():
-                img = Image.new("RGBA", (64, 64), (9, 105, 218, 255))
-                draw = ImageDraw.Draw(img)
-                draw.rounded_rectangle((2, 2, 61, 61), radius=14, fill=(9, 105, 218, 255))
-                draw.polygon([(35, 10), (17, 36), (31, 36), (27, 54), (47, 27), (33, 27)], fill=(255, 255, 255, 255))
-                return img
+            ico_path, _ = ensure_app_icons()
+            tray_img = build_lightning_icon_image(64)
 
-            bg = "#f6f8fa" if load_config().get("theme", "light") == "light" else "#0d1117"
+            bg = "#f4f6fa" if load_config().get("theme", "light") == "light" else "#0b0f17"
             win = webview.create_window(
                 title="Colab Station · 桌面端 Colab 管理中控台",
                 url=url,
@@ -161,13 +157,21 @@ def main() -> None:
                             pystray.MenuItem("打开 Colab Station", _restore_window, default=True),
                             pystray.MenuItem("退出程序", _exit_from_tray),
                         )
-                        icon = pystray.Icon("ColabStation", _build_tray_icon_image(), "Colab Station", menu=menu)
+                        icon = pystray.Icon("ColabStation", tray_img, "Colab Station", menu=menu)
                         tray_state["icon"] = icon
                         threading.Thread(target=icon.run, daemon=True).start()
                 try:
                     win.hide()
                 except Exception:
                     pass
+
+            def _handle_window_action(action: str) -> None:
+                if action == "tray":
+                    _minimize_to_tray()
+                elif action == "exit":
+                    _exit_from_tray()
+
+            set_window_action_handler(_handle_window_action)
 
             def _on_closing() -> bool:
                 if tray_state.get("force_exit"):
@@ -178,27 +182,21 @@ def main() -> None:
                     return False
                 if action == "exit":
                     return True
-                # MB_YESNOCANCEL (0x3) | MB_ICONQUESTION (0x20) | MB_SYSTEMMODAL (0x1000) | MB_TOPMOST (0x40000)
-                choice = ctypes.windll.user32.MessageBoxW(
-                    0,
-                    "选择「是」：最小化到系统托盘后台运行（保留保活心跳与端口转发）\n"
-                    "选择「否」：彻底退出程序\n"
-                    "选择「取消」：返回窗口\n\n"
-                    "可在「账号与设置」中修改默认关闭行为。",
-                    "关闭 Colab Station",
-                    0x00041023,
-                )
-                if choice == 6:  # IDYES -> 最小化到托盘
-                    _minimize_to_tray()
-                    return False
-                if choice == 7:  # IDNO -> 退出
-                    return True
-                return False  # IDCANCEL -> 留在本窗口
+                # 在后台线程触发应用内关闭弹窗，避免阻塞 WinForms closing 钩子
+                def _prompt_in_app() -> None:
+                    try:
+                        win.evaluate_js("window.openCloseConfirmModal && window.openCloseConfirmModal()")
+                    except Exception:
+                        pass
+
+                threading.Thread(target=_prompt_in_app, daemon=True).start()
+                return False
 
             win.events.closing += _on_closing
             try:
-                webview.start(gui="edgechromium")
+                webview.start(gui="edgechromium", icon=str(ico_path))
             finally:
+                set_window_action_handler(None)
                 _stop_tray()
     finally:
         keepalive_manager.stop_all()

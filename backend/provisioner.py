@@ -173,11 +173,14 @@ class ProvisionTaskManager:
         gpu: str | None = "L4",
         high_mem: bool = False,
         tpu: str | None = None,
+        runtime_type: str = "python3",
+        runtime_version: str = "",
         max_retries: int = 3,
         retry_delay_sec: int = 5,
         mismatch_action: str = "release_and_retry",  # release_and_retry | accept
         min_vram_gb: int = 0,
         avoid_40g: bool = False,
+        auto_mount_drive: bool = False,
         notify_on_success: bool = True,
     ) -> dict[str, Any]:
         clean_name = re.sub(r"[^a-zA-Z0-9_.-]", "-", session_name.strip())
@@ -188,6 +191,10 @@ class ProvisionTaskManager:
 
         total_attempts = max(1, min(int(max_retries), 999))
         delay_sec = max(1, min(int(retry_delay_sec), 600))
+        clean_rtype = str(runtime_type or "python3").strip() or "python3"
+        if clean_rtype not in ("python3", "ir", "julia"):
+            clean_rtype = "python3"
+        clean_rver = str(runtime_version or "").strip()
         is_a100 = bool(gpu and gpu.upper() == "A100")
         min_vram = max(0, int(min_vram_gb))
         if is_a100 and avoid_40g:
@@ -205,10 +212,16 @@ class ProvisionTaskManager:
             spec_label = tpu.upper() if (tpu and tpu.upper() != "NONE") else (gpu.upper() if gpu else "CPU")
             if high_mem:
                 spec_label += " High-RAM"
+            if clean_rtype != "python3":
+                spec_label += f" ({clean_rtype})"
+            if clean_rver:
+                spec_label += f" [{clean_rver}]"
             if is_a100 and avoid_40g:
                 spec_label += " (不要40G显存版本)"
             elif min_vram > 0:
                 spec_label += f" (>={min_vram}GB)"
+            if auto_mount_drive:
+                spec_label += " + 自动挂载云盘"
             self.requested_spec = spec_label
             self.logs = []
             self.result = None
@@ -216,7 +229,20 @@ class ProvisionTaskManager:
 
         t = threading.Thread(
             target=self._worker,
-            args=(clean_name, gpu, high_mem, tpu, total_attempts, delay_sec, mismatch_action, min_vram, notify_on_success),
+            args=(
+                clean_name,
+                gpu,
+                high_mem,
+                tpu,
+                clean_rtype,
+                clean_rver,
+                total_attempts,
+                delay_sec,
+                mismatch_action,
+                min_vram,
+                auto_mount_drive,
+                notify_on_success,
+            ),
             daemon=True,
         )
         t.start()
@@ -237,10 +263,13 @@ class ProvisionTaskManager:
         gpu: str | None,
         high_mem: bool,
         tpu: str | None,
+        runtime_type: str,
+        runtime_version: str,
         total_attempts: int,
         delay_sec: int,
         mismatch_action: str,
         min_vram_gb: int,
+        auto_mount_drive: bool,
         notify_on_success: bool,
     ) -> None:
         action_label = "自动释放并重试" if mismatch_action == "release_and_retry" else "按创建成功处理"
@@ -263,12 +292,15 @@ class ProvisionTaskManager:
             self._log(f"--- 第 {idx}/{total_attempts} 次尝试分配 ---")
 
             try:
-                created = colab_bridge.create_runtime(
-                    session_name=session_name,
-                    gpu=gpu,
-                    high_mem=high_mem,
-                    tpu=tpu,
-                )
+                kwargs: dict[str, Any] = {
+                    "session_name": session_name,
+                    "gpu": gpu,
+                    "high_mem": high_mem,
+                    "tpu": tpu,
+                }
+                if runtime_version:
+                    kwargs["runtime_version"] = runtime_version
+                created = colab_bridge.create_runtime(**kwargs)
             except Exception as exc:
                 last_reason = str(exc)
                 self._log(f"第 {idx} 次申请失败: {last_reason}")
@@ -309,13 +341,38 @@ class ProvisionTaskManager:
             if matched or mismatch_action == "accept":
                 note = "匹配目标硬件" if matched else f"非目标运行时但按策略接受（{reason}）"
                 self._log(f"创建成功！[{session_name}] 实际规格: {actual_desc} | {note}")
+                drive_mounted: bool | None = None
+                drive_note = ""
+                if auto_mount_drive:
+                    self._log(f"正在为 [{session_name}] 自动静默挂载 Google Drive...")
+                    try:
+                        colab_bridge.mount_drive(session_name)
+                        drive_mounted = True
+                        drive_note = "\n云盘状态: 已自动挂载 (/content/drive)"
+                        self._log("Google Drive 自动挂载成功 (/content/drive)。")
+                    except Exception as drive_err:
+                        drive_mounted = False
+                        drive_note = f"\n云盘状态: 自动挂载失败 ({drive_err})"
+                        self._log(f"[警告] 自动挂载 Google Drive 失败（实例已创建，可稍后手动挂载）: {drive_err}")
+
+                if runtime_type and runtime_type != "python3":
+                    self._log(f"正在切换运行时内核类型至 {runtime_type}...")
+                    try:
+                        colab_bridge.switch_runtime_kernel(session_name, runtime_type, runtime_version=runtime_version)
+                        self._log(f"已启动 {runtime_type} 内核。")
+                    except Exception as kern_err:
+                        self._log(f"[警告] 切换内核 {runtime_type} 失败（实例已创建，默认保留 Python 3）: {kern_err}")
+
                 res_obj = {
                     "session_name": session_name,
                     "endpoint": rt_info.get("endpoint", ""),
                     "hardware": rt_info.get("hardware", ""),
                     "shape": rt_info.get("shape", ""),
+                    "runtime_type": runtime_type,
+                    "runtime_version": runtime_version,
                     "probed_vram_gb": round(probed_vram, 1) if probed_vram is not None else None,
                     "matched_target": matched,
+                    "drive_mounted": drive_mounted,
                     "note": note,
                     "attempts": idx,
                     "raw_output": created.get("output", ""),
@@ -327,7 +384,7 @@ class ProvisionTaskManager:
                 if notify_on_success:
                     notify_user_success(
                         "Colab Station · 运行时创建成功",
-                        f"会话 [{session_name}] 已就绪！\n实际规格: {actual_desc}\n尝试次数: {idx}/{total_attempts}\n说明: {note}",
+                        f"会话 [{session_name}] 已就绪！\n实际规格: {actual_desc}\n尝试次数: {idx}/{total_attempts}\n说明: {note}{drive_note}",
                     )
                 return
 

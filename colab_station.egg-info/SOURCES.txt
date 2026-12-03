@@ -1,9 +1,0 @@
-pyproject.toml
-backend/__init__.py
-backend/env_setup.py
-backend/settings.py
-colab_station.egg-info/PKG-INFO
-colab_station.egg-info/SOURCES.txt
-colab_station.egg-info/dependency_links.txt
-colab_station.egg-info/requires.txt
-colab_station.egg-info/top_level.txt

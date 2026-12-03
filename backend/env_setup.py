@@ -83,6 +83,22 @@ def _read_colab_version_fast(colab_exe: str | None) -> str | None:
     return None
 
 
+def _is_valid_account_entry(name: str, info: Any) -> bool:
+    """排除 colab-ext 清空账号后自动回填的无凭据空白 default 占位配置。"""
+    if name.strip().lower() != "default":
+        return True
+    if not isinstance(info, dict):
+        return False
+    if info.get("email") or info.get("user_id") or info.get("adc_credentials_file"):
+        return True
+    acct_dir = COLAB_CONFIG_ROOT / "accounts" / name
+    if acct_dir.is_dir():
+        for p in acct_dir.iterdir():
+            if p.is_file() and "token" in p.name.lower():
+                return True
+    return False
+
+
 def _check_accounts_offline() -> tuple[bool, str]:
     """直接读取本地 ~/.config/colab-cli/accounts.json 判断账号是否已配置（~1ms，不启子进程）。"""
     acct_json = COLAB_CONFIG_ROOT / "accounts.json"
@@ -92,8 +108,11 @@ def _check_accounts_offline() -> tuple[bool, str]:
         data = json.loads(acct_json.read_text(encoding="utf-8"))
         accounts = data.get("accounts") or {}
         if isinstance(accounts, dict) and accounts:
-            active = data.get("active") or next(iter(accounts.keys()))
-            info = accounts.get(active) if isinstance(accounts.get(active), dict) else {}
+            valid = {k: v for k, v in accounts.items() if _is_valid_account_entry(str(k), v)}
+            if not valid:
+                return False, ""
+            active = data.get("active") if data.get("active") in valid else next(iter(valid.keys()))
+            info = valid.get(active) if isinstance(valid.get(active), dict) else {}
             email = info.get("email") or active
             return True, f"活跃账号: {active} ({email})"
         if isinstance(accounts, list) and accounts:

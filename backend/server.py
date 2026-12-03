@@ -4,7 +4,8 @@
 from __future__ import annotations
 
 import concurrent.futures
-from typing import Any
+import threading
+from typing import Any, Callable
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -65,11 +66,14 @@ class CreateRuntimeReq(BaseModel):
     gpu: str | None = "L4"
     high_mem: bool = False
     tpu: str | None = None
+    runtime_type: str = Field(default="python3", pattern="^(python3|ir|julia)$")
+    runtime_version: str = ""
     max_retries: int = Field(default=3, ge=1, le=999)
     retry_delay_sec: int = Field(default=5, ge=1, le=600)
     mismatch_action: str = Field(default="release_and_retry", pattern="^(release_and_retry|accept)$")
     min_vram_gb: int = Field(default=0, ge=0, le=1024)
     avoid_40g: bool = False
+    auto_mount_drive: bool = False
     notify_on_success: bool = True
 
 
@@ -83,19 +87,6 @@ class ExecCodeReq(BaseModel):
     language: str = Field(default="bash", pattern="^(python|bash)$")
     timeout: int = Field(default=35, ge=5, le=120)
     retries: int = Field(default=3, ge=1, le=5)
-
-
-class BackgroundTaskReq(BaseModel):
-    session_name: str
-    command: str
-    log_path: str = "/tmp/colab_station_task.log"
-    mount_drive_first: bool = False
-
-
-class TailLogReq(BaseModel):
-    session_name: str
-    log_path: str = "/tmp/colab_station_task.log"
-    lines: int = Field(default=80, ge=10, le=500)
 
 
 class KeepaliveReq(BaseModel):
@@ -132,6 +123,20 @@ class SettingsUpdateReq(BaseModel):
     updates: dict[str, Any]
 
 
+class WindowActionReq(BaseModel):
+    action: str = Field(pattern="^(tray|exit)$")
+    remember: bool = False
+
+
+_window_action_handler: Callable[[str], None] | None = None
+
+
+def set_window_action_handler(handler: Callable[[str], None] | None) -> None:
+    """由桌面端主进程注册窗口最小化到托盘/退出的回调。"""
+    global _window_action_handler
+    _window_action_handler = handler
+
+
 # ---------------- 环境检测与一键安装 ----------------
 
 @app.get("/api/env")
@@ -164,11 +169,13 @@ def api_account_login(req: AccountLoginReq):
 @app.get("/api/overview")
 def api_overview(force: bool = False):
     env_info = env_setup.inspect_environment(check_update=False, force=force)
+    runtime_options = colab_bridge.fetch_web_runtime_options(force=force)
     if not env_info["colab_installed"]:
         return {
             "ok": True,
             "data": {
                 "env": env_info,
+                "runtime_options": runtime_options,
                 "accounts": [],
                 "usage": None,
                 "runtimes": [],
@@ -213,6 +220,7 @@ def api_overview(force: bool = False):
         "ok": True,
         "data": {
             "env": env_info,
+            "runtime_options": runtime_options,
             "accounts": accounts,
             "usage": usage,
             "runtimes": runtimes,
@@ -242,11 +250,14 @@ def api_create_runtime(req: CreateRuntimeReq):
         gpu=req.gpu,
         high_mem=req.high_mem,
         tpu=req.tpu,
+        runtime_type=req.runtime_type,
+        runtime_version=req.runtime_version,
         max_retries=req.max_retries,
         retry_delay_sec=req.retry_delay_sec,
         mismatch_action=req.mismatch_action,
         min_vram_gb=req.min_vram_gb,
         avoid_40g=req.avoid_40g,
+        auto_mount_drive=req.auto_mount_drive,
         notify_on_success=req.notify_on_success,
     )
 
@@ -306,7 +317,7 @@ def api_drive_status(req: SessionActionReq):
     return _wrap(colab_bridge.drive_status, req.session_name)
 
 
-# ---------------- 超时安全执行与后台任务日志 ----------------
+# ---------------- 超时安全执行 ----------------
 
 @app.post("/api/exec")
 def api_exec(req: ExecCodeReq):
@@ -317,34 +328,6 @@ def api_exec(req: ExecCodeReq):
         language=req.language,
         timeout=req.timeout,
         retries=req.retries,
-    )
-
-
-@app.post("/api/exec/background")
-def api_exec_background(req: BackgroundTaskReq):
-    def _do():
-        mount_out = None
-        if req.mount_drive_first:
-            m = colab_bridge.mount_drive(req.session_name)
-            mount_out = m.get("output")
-        res = safe_exec.launch_background_task(
-            session_name=req.session_name,
-            bash_command=req.command,
-            log_path=req.log_path,
-        )
-        res["mount_output"] = mount_out
-        return res
-
-    return _wrap(_do)
-
-
-@app.post("/api/exec/tail")
-def api_exec_tail(req: TailLogReq):
-    return _wrap(
-        safe_exec.tail_remote_log,
-        session_name=req.session_name,
-        log_path=req.log_path,
-        lines=req.lines,
     )
 
 
@@ -407,6 +390,16 @@ def api_get_settings():
 @app.post("/api/settings")
 def api_save_settings(req: SettingsUpdateReq):
     return _wrap(save_config, req.updates)
+
+
+@app.post("/api/app/window-action")
+def api_window_action(req: WindowActionReq):
+    if req.remember:
+        save_config({"close_action": req.action})
+    handler = _window_action_handler
+    if handler is not None:
+        threading.Timer(0.05, handler, args=(req.action,)).start()
+    return {"ok": True, "data": {"action": req.action, "remembered": req.remember, "handled": handler is not None}}
 
 
 if FRONTEND_DIR.exists():
