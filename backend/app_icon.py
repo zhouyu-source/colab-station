@@ -6,11 +6,11 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from .settings import FRONTEND_DIR
+
 if TYPE_CHECKING:
     from PIL import Image
 
-APP_ROOT = Path(__file__).resolve().parent.parent
-FRONTEND_DIR = APP_ROOT / "frontend"
 ICON_ICO_PATH = FRONTEND_DIR / "favicon.ico"
 ICON_SVG_PATH = FRONTEND_DIR / "favicon.svg"
 
@@ -84,6 +84,9 @@ def build_lightning_icon_image(size: int = 256) -> "Image.Image":
 
 def ensure_app_icons() -> tuple[Path, Path]:
     """确保 frontend/favicon.svg 与多分辨率 frontend/favicon.ico 已生成。"""
+    if ICON_ICO_PATH.exists() and ICON_SVG_PATH.exists():
+        return ICON_ICO_PATH, ICON_SVG_PATH
+
     FRONTEND_DIR.mkdir(parents=True, exist_ok=True)
     if not ICON_SVG_PATH.exists() or ICON_SVG_PATH.read_text(encoding="utf-8") != _SVG_LOGO:
         ICON_SVG_PATH.write_text(_SVG_LOGO, encoding="utf-8")

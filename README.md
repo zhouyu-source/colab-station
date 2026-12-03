@@ -1,24 +1,176 @@
-# Colab Station — Windows 桌面端 Google Colab 管理中控台
+# Colab Station
 
-基于 `Python FastAPI + pywebview (Windows WebView2)` 构建，原生直连 `google-colab-cli`，提供轻量、通用的多账号与多运行时桌面管理体验。
+<div align="center">
 
-## 核心能力
-- **毫秒级 CLI 环境检测与一键安装/升级**：通过本地 `uv tool` 元数据与账号配置离线秒级检测 `google-colab-cli`、`uv`、OpenSSH 与 SSH 密钥状态，支持界面内一键安装/升级及生成 `~/.ssh/id_ed25519` 密钥。
-- **多账号与运行时调度**：支持添加、切换、重新授权与删除 Google 账号；支持按显卡型号创建运行时、配置重试次数、处理非目标显卡策略（自动释放重分配或保留）以及创建成功后桌面弹窗+提示音提醒；支持幽灵实例一键清零。
-- **一键直连运行时**：
-  - **网页直连**：调用 `colab url -s <name> --open` 直接在浏览器附着并打开对应运行时。
-  - **本地 SSH 终端**：一键拉起 Windows Terminal / PowerShell 进入 `colab ssh -s <name>` 交互终端。
-  - **原生 SSH 端口转发**：通过 `colab ssh --proxy-mode` 直接把远端端口映射到本机 `127.0.0.1:<local_port>`，无需 WSL。
-- **控制台与自定义快捷指令**：内置 35 秒超时防假死引擎与 `nohup` 后台脱机启动及日志轮询；支持对快捷指令进行新增、编辑、删除及 JSON 批量导入/导出。
-- **深浅双色主题切换**：支持全局深色模式与浅色模式一键切换并自动持久化。
+**Windows 桌面端 Google Colab 管理中控台**
 
-## 快速启动
-- **双击启动桌面窗口**：运行 `start_colab_manager.bat`
-- **命令行启动桌面窗口**：
-  ```powershell
-  .\.venv\Scripts\python.exe run.py
-  ```
-- **仅浏览器模式**：
-  ```powershell
-  .\.venv\Scripts\python.exe run.py --web-only
-  ```
+基于 `Python FastAPI + pywebview (Windows Edge WebView2)` 与 `google-colab-cli` 构建的原生轻量级桌面应用，提供多账号切换、GPU/TPU 运行时调度、SSH 交互终端、Google Drive 静默挂载、端口转发与防休眠保活。
+
+[![Python](https://img.shields.io/badge/Python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11-0078D6?logo=windows&logoColor=white)](https://github.com/zhouyu-source/colab-station)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.115%2B-009688?logo=fastapi&logoColor=white)](https://fastapi.tiangolo.com/)
+[![Releases](https://img.shields.io/github/v/release/zhouyu-source/colab-station?label=Download%20EXE&color=blue)](https://github.com/zhouyu-source/colab-station/releases)
+
+</div>
+
+---
+
+## 目录
+
+- [功能特性](#功能特性)
+- [环境要求](#环境要求)
+- [快速开始](#快速开始)
+  - [方式一：直接下载桌面便携版（推荐）](#方式一直接下载桌面便携版推荐)
+  - [方式二：从源码运行](#方式二从源码运行)
+- [打包为单文件 EXE](#打包为单文件-exe)
+- [项目结构](#项目结构)
+- [配置与日志说明](#配置与日志说明)
+- [测试](#测试)
+
+---
+
+## 功能特性
+
+### 1. 运行时管理
+- **账号配额与算力概览**：实时展示当前活跃 Google 账号、CCU 算力余额、当前每小时消耗速率与活跃分配数。
+- **精细化运行时创建**：
+  - 按当前账号实际可用权限动态过滤硬件加速器（`T4` / `L4` / `A100` / `H100` / `G4` / `TPU` 等）与 High-RAM 高内存可用状态。
+  - 与 Colab 网页端同步运行时类型（`Python 3` / `R` / `Julia`）及运行时版本，选择硬件后自动生成 `<硬件>-XXXX` 会话名。
+  - 针对 `A100` 提供“不要 40G 显存版本”筛选，支持分配到非目标配置时的自动释放重试、创建成功后自动挂载 Google Drive 以及 Windows 桌面通知与提示音。
+- **全生命周期会话操作**：
+  - **SSH 交互终端**：一键唤起 Windows Terminal / PowerShell 进入 `colab ssh -s <会话名>`。
+  - **Google Drive 挂载**：支持一键静默挂载/卸载云盘并自动探测当前挂载状态。
+  - **防休眠保活**：后台定时发送保活心跳（间隔可在 `60 - 3600` 秒之间自定义）。
+  - **原生 SSH 端口转发**：通过 `colab ssh --proxy-mode` 将远端服务端口映射至本机 `127.0.0.1`，无需 WSL。
+  - 支持单个“销毁实例”及顶部一键“销毁所有实例”。
+
+### 2. 控制台与一键指令
+- **安全命令执行引擎**：向指定运行时的远程环境投递 Bash 命令或 Python 脚本（具备 35 秒超时保护），支持 `Ctrl + Enter` 快捷执行，并自动识别输出中的 Cloudflare 隧道 URL。
+- **自定义一键指令库**：支持新建、编辑、删除指令、将编辑器当前内容存为指令，以及 JSON 批量合并/覆盖导入与导出。
+
+### 3. CLI 检测与一键安装
+- **本地快速环境体检**：离线检查 `google-colab-cli`、`uv`、OpenSSH 客户端与 `~/.ssh/id_ed25519` SSH 密钥状态。
+- **一键安装与密钥生成**：支持通过 `uv tool` 或 `pip --user` 在界面内安装/升级 `google-colab-cli` 并生成 Ed25519 SSH 密钥。
+
+### 4. 多账号与桌面交互体验
+- **多账号管理**：支持添加新 Google 账号、切换活跃账号、重新授权与删除账号；过滤已清空账号后的空白占位状态；未登录时自动引导进入账号页并安全锁定依赖登录的操作按钮。
+- **双色主题与托盘运行**：默认浅色模式，支持一键切换浅色/深色主题；窗口关闭时可选择最小化到系统托盘后台保留心跳与端口转发，或直接退出。
+
+---
+
+## 环境要求
+
+- **操作系统**：Windows 10 / Windows 11（64 位），已安装 Microsoft Edge WebView2 运行时（Windows 11 默认内置）。
+- **外部工具**（未安装时可在应用内“CLI 检测与安装”页面一键安装）：
+  - `google-colab-cli`
+  - OpenSSH 客户端（Windows 10/11 系统自带或可选功能）
+- **源码运行 / 打包额外依赖**：Python `>= 3.11`。
+
+---
+
+## 快速开始
+
+### 方式一：直接下载桌面便携版（推荐）
+
+1. 前往 GitHub [Releases](https://github.com/zhouyu-source/colab-station/releases) 页面下载最新的 **`ColabStation.exe`**。
+2. 双击运行即可打开桌面窗口（支持将其置于任意可写目录，配置 `config.json` 与运行日志 `app.log` 会保存在同级目录；若当前目录只读则自动回退到 `%LOCALAPPDATA%\ColabStation`）。
+3. 命令行可选启动参数：
+
+```powershell
+# 默认端口（18765，冲突时自动分配可用端口）
+.\ColabStation.exe
+
+# 指定本地服务端口
+.\ColabStation.exe --port 18800
+
+# 仅启动本地后端服务并在默认浏览器中打开（不创建桌面窗口）
+.\ColabStation.exe --web-only
+```
+
+### 方式二：从源码运行
+
+1. 克隆仓库并安装依赖：
+
+```powershell
+git clone https://github.com/zhouyu-source/colab-station.git
+cd colab-station
+
+# 推荐使用 uv 创建虚拟环境并安装（或使用 pip）
+uv venv .venv
+uv pip install --python .venv\Scripts\python.exe -e ".[dev,build]"
+```
+
+2. 启动应用：
+
+```powershell
+# 方式 A：直接双击或运行启动脚本（无控制台窗口）
+.\start_colab_manager.bat
+
+# 方式 B：命令行启动桌面窗口
+.\.venv\Scripts\python.exe run.py
+
+# 方式 C：仅在浏览器中打开
+.\.venv\Scripts\python.exe run.py --web-only
+```
+
+---
+
+## 打包为单文件 EXE
+
+仓库已提供配置好的 PyInstaller 规格文件 [`ColabStation.spec`](ColabStation.spec)，安装 `pyinstaller` 后在项目根目录运行：
+
+```powershell
+.\.venv\Scripts\python.exe -m PyInstaller --noconfirm --clean ColabStation.spec
+```
+
+构建产物将输出在 `dist\ColabStation.exe`。
+
+---
+
+## 项目结构
+
+```text
+colab-station/
+├── backend/
+│   ├── __init__.py
+│   ├── app_icon.py         # 闪电 SVG / 多尺寸 ICO 图标生成与解析
+│   ├── colab_bridge.py     # google-colab-cli 命令与远端配额/选项封装
+│   ├── env_setup.py        # CLI、uv、OpenSSH 与本地账号状态检测及安装
+│   ├── keepalive.py        # 运行时防休眠后台心跳调度器
+│   ├── provisioner.py      # 运行时异步分配、规格校验重试与 Windows 通知
+│   ├── safe_exec.py        # 带超时保护的远端 Bash / Python 安全执行引擎
+│   ├── server.py           # FastAPI REST API 与前端静态资源服务
+│   ├── settings.py         # 应用配置、路径（含 PyInstaller 冻结适配）与预设管理
+│   └── tunnel_manager.py   # 原生 SSH 本地端口转发进程管理
+├── frontend/
+│   ├── index.html          # 单页桌面控制台骨架与 SVG 图标库
+│   ├── styles.css          # 浅色/深色双主题样式与自定义下拉组件
+│   ├── app.js              # 前端交互状态机与生命周期控制
+│   ├── favicon.ico         # 应用与窗口图标
+│   └── favicon.svg         # 矢量闪电 Logo
+├── tests/
+│   └── test_app.py         # 后端接口、配置迁移、调度器与前端约束单元测试
+├── ColabStation.spec       # PyInstaller 单文件打包配置文件
+├── pyproject.toml          # 项目元数据与依赖定义
+├── run.py                  # 桌面端主入口（FastAPI + pywebview + pystray）
+├── start_colab_manager.bat # Windows 源码一键静默启动脚本
+└── .gitignore
+```
+
+---
+
+## 配置与日志说明
+
+- **`config.json`**：存储全局代理地址、自定义 `colab.exe` 路径、心跳间隔、主题偏好、关闭窗口动作以及一键指令列表（首次修改设置或保存指令后在运行目录自动生成）。
+- **`app.log`**：在无控制台模式下记录标准输出、错误流及启动异常详情。
+- **Google 账号凭据**：全部由本机 `google-colab-cli` 管理（存储于用户目录 `~/.config/colab-cli/`），Colab Station 本身不持久化任何 OAuth Token 或密码。
+
+---
+
+## 测试
+
+运行自动化单元测试套件（不触发真实云端分配）：
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests/test_app.py -q
+```

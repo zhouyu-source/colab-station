@@ -18,7 +18,7 @@ from .env_setup import install_manager
 from .keepalive import keepalive_manager
 from .provisioner import provision_manager
 from .settings import (
-    APP_ROOT,
+    FRONTEND_DIR,
     delete_preset,
     import_presets,
     load_config,
@@ -26,8 +26,6 @@ from .settings import (
     upsert_preset,
 )
 from .tunnel_manager import tunnel_manager
-
-FRONTEND_DIR = APP_ROOT / "frontend"
 
 app = FastAPI(title="Colab Station", version="0.2.0")
 app.add_middleware(

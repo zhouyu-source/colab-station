@@ -6,11 +6,33 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 import uuid
 from pathlib import Path
 from typing import Any
 
-APP_ROOT = Path(__file__).resolve().parent.parent
+
+def _resolve_runtime_roots() -> tuple[Path, Path]:
+    """区分内置只读资源目录（_MEIPASS / 源码根目录）与可写配置目录（EXE 同级目录或 LocalAppData）。"""
+    if getattr(sys, "frozen", False):
+        resource_root = Path(getattr(sys, "_MEIPASS", Path(sys.executable).resolve().parent))
+        exe_dir = Path(sys.executable).resolve().parent
+        # 优先放在 EXE 同级目录（便携版体验）；若无写权限则回退到 LocalAppData
+        try:
+            probe = exe_dir / ".colab_station_write_probe"
+            probe.touch()
+            probe.unlink()
+            data_root = exe_dir
+        except OSError:
+            data_root = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "ColabStation"
+            data_root.mkdir(parents=True, exist_ok=True)
+        return resource_root, data_root
+    repo_root = Path(__file__).resolve().parent.parent
+    return repo_root, repo_root
+
+
+RESOURCE_ROOT, APP_ROOT = _resolve_runtime_roots()
+FRONTEND_DIR = RESOURCE_ROOT / "frontend"
 CONFIG_PATH = APP_ROOT / "config.json"
 
 DEFAULT_PRESET_SCRIPTS: list[dict[str, Any]] = [

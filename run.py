@@ -16,8 +16,21 @@ import urllib.request
 import webbrowser
 from pathlib import Path
 
-APP_DIR = Path(__file__).resolve().parent
-LOG_FILE = APP_DIR / "app.log"
+def _resolve_log_file() -> Path:
+    base = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+    candidate = base / "app.log"
+    try:
+        with open(candidate, "a", encoding="utf-8"):
+            pass
+        return candidate
+    except OSError:
+        fallback_dir = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "ColabStation"
+        fallback_dir.mkdir(parents=True, exist_ok=True)
+        return fallback_dir / "app.log"
+
+
+APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+LOG_FILE = _resolve_log_file()
 
 
 def _ensure_stdio() -> None:
