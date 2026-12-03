@@ -616,3 +616,58 @@ def test_list_accounts_filters_empty_default_placeholder(tmp_path: Path, monkeyp
     )
     ok, _ = env_setup._check_accounts_offline()
     assert ok is False
+
+
+def test_collect_runtime_metrics_and_endpoint():
+    from backend import safe_exec
+
+    sample_payload = {
+        "collected_at": 1796281587.12,
+        "cpu": {"percent": 28.4, "cores": 2, "load_1m": 0.65},
+        "memory": {"used_gb": 4.2, "total_gb": 12.7, "percent": 33.1},
+        "gpu": {
+            "available": True,
+            "items": [
+                {
+                    "name": "NVIDIA L4",
+                    "util_pct": 64.0,
+                    "mem_used_mb": 6144.0,
+                    "mem_total_mb": 23034.0,
+                    "mem_pct": 26.7,
+                    "temp_c": 52,
+                }
+            ],
+        },
+        "disk": {"mount": "/content", "used_gb": 29.5, "total_gb": 78.2, "free_gb": 48.7, "percent": 37.7},
+    }
+    fake_exec_res = {
+        "ok": True,
+        "returncode": 0,
+        "stdout": f"__METRICS_JSON__:{json.dumps(sample_payload)}\n",
+        "stderr": "",
+        "elapsed_sec": 1.18,
+        "attempts": 1,
+    }
+    with patch("backend.safe_exec.exec_safe", return_value=fake_exec_res) as mock_exec:
+        parsed = safe_exec.collect_runtime_metrics("L4-TEST")
+    assert parsed["session_name"] == "L4-TEST"
+    assert parsed["cpu"]["percent"] == 28.4
+    assert parsed["gpu"]["items"][0]["util_pct"] == 64.0
+    assert parsed["disk"]["percent"] == 37.7
+    mock_exec.assert_called_once()
+
+    client = TestClient(app)
+    with patch("backend.server.safe_exec.collect_runtime_metrics", return_value=parsed):
+        res = client.post("/api/runtimes/metrics", json={"session_name": "L4-TEST"})
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert body["data"]["disk"]["mount"] == "/content"
+
+    js = (PROJECT_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
+    css = (PROJECT_ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
+    assert "/api/runtimes/metrics" in js
+    assert "renderRuntimeMetricsInner" in js
+    assert "pollAllRuntimeMetrics" in js
+    assert ".runtime-metrics" in css
+    assert ".metrics-grid" in css

@@ -315,6 +315,11 @@ def api_drive_status(req: SessionActionReq):
     return _wrap(colab_bridge.drive_status, req.session_name)
 
 
+@app.post("/api/runtimes/metrics")
+def api_runtime_metrics(req: SessionActionReq):
+    return _wrap(safe_exec.collect_runtime_metrics, req.session_name)
+
+
 # ---------------- 超时安全执行 ----------------
 
 @app.post("/api/exec")

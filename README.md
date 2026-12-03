@@ -37,7 +37,8 @@
   - 按当前账号实际可用权限动态过滤硬件加速器（`T4` / `L4` / `A100` / `H100` / `G4` / `TPU` 等）与 High-RAM 高内存可用状态。
   - 与 Colab 网页端同步运行时类型（`Python 3` / `R` / `Julia`）及运行时版本，选择硬件后自动生成 `<硬件>-XXXX` 会话名。
   - 针对 `A100` 提供“不要 40G 显存版本”筛选，支持分配到非目标配置时的自动释放重试、创建成功后自动挂载 Google Drive 以及 Windows 桌面通知与提示音。
-- **全生命周期会话操作**：
+- **全生命周期会话操作与负载监视**：
+  - **实时负载监视器**：每 5 秒自动探测已纳管运行时的 **CPU 利用率/核心数/负载/内存**、**GPU 核心利用率/显存占用/温度** 以及 **`/content` 硬盘空间占比**，支持局部平滑刷新与随时暂停/手动采样。
   - **SSH 交互终端**：一键唤起 Windows Terminal / PowerShell 进入 `colab ssh -s <会话名>`。
   - **Google Drive 挂载**：支持一键静默挂载/卸载云盘并自动探测当前挂载状态。
   - **防休眠保活**：后台定时发送保活心跳（间隔可在 `60 - 3600` 秒之间自定义）。
@@ -138,7 +139,7 @@ colab-station/
 │   ├── env_setup.py        # CLI、uv、OpenSSH 与本地账号状态检测及安装
 │   ├── keepalive.py        # 运行时防休眠后台心跳调度器
 │   ├── provisioner.py      # 运行时异步分配、规格校验重试与 Windows 通知
-│   ├── safe_exec.py        # 带超时保护的远端 Bash / Python 安全执行引擎
+│   ├── safe_exec.py        # 远端 Bash / Python 安全执行引擎及 CPU/GPU/硬盘负载采样
 │   ├── server.py           # FastAPI REST API 与前端静态资源服务
 │   ├── settings.py         # 应用配置、路径（含 PyInstaller 冻结适配）与预设管理
 │   └── tunnel_manager.py   # 原生 SSH 本地端口转发进程管理

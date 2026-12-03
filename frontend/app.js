@@ -7,15 +7,20 @@ let globalState = {
   installPollTimer: null,
   provisionPollTimer: null,
   autoRefreshTimer: null,
+  metricsTimer: null,
   refreshing: null,
   initialReady: false,
   didAutoRouteUnauth: false,
   lastRefreshAt: null,
   detectedTunnelUrl: null,
   probingDrive: new Set(),
+  probingMetrics: new Set(),
+  metricsPaused: new Set(),
+  runtimeMetrics: {},
 };
 
 const AUTO_REFRESH_MS = 60000;
+const METRICS_POLL_MS = 5000;
 const LS_AUTO_REFRESH = "colab_station_auto_refresh";
 const LS_LAST_TAB = "colab_station_last_tab";
 
@@ -161,6 +166,9 @@ function switchTab(tabName) {
   } catch {}
   const main = document.querySelector(".main");
   if (main) main.scrollTop = 0;
+  if (tabName === "runtimes" && typeof pollAllRuntimeMetrics === "function") {
+    pollAllRuntimeMetrics(false);
+  }
 }
 
 /* ==================== 弹窗 ==================== */
@@ -485,6 +493,7 @@ function renderOverview(data) {
     listEl.innerHTML = runtimes.map((rt) => renderRuntimeCard(rt)).join("");
     probeMissingDriveStatus(runtimes);
   }
+  syncMetricsPollingForRuntimes(runtimes);
 
   const fwBadge = document.getElementById("forward-count-badge");
   if (fwBadge) fwBadge.textContent = `${forwards.length} 条`;
@@ -559,6 +568,230 @@ function renderForwardCard(fw) {
     </div>`;
 }
 
+function metricToneClass(pct) {
+  const n = Number(pct);
+  if (!Number.isFinite(n)) return "";
+  if (n >= 85) return "is-err";
+  if (n >= 60) return "is-warn";
+  return "";
+}
+
+function formatGpuSummary(gpu) {
+  if (!gpu || !gpu.available || !Array.isArray(gpu.items) || !gpu.items.length) {
+    return {
+      pctText: "--",
+      pct: 0,
+      hasGpu: false,
+      subText: "当前为 CPU / TPU 运行环境",
+      vramPct: 0,
+      vramText: "",
+    };
+  }
+  const primary = gpu.items[0];
+  const count = gpu.items.length;
+  const pct = Number(primary.util_pct || 0);
+  const usedGb = (Number(primary.mem_used_mb || 0) / 1024).toFixed(1);
+  const totalGb = (Number(primary.mem_total_mb || 0) / 1024).toFixed(1);
+  const vramPct = Number(primary.mem_pct || 0);
+  const tempPart = primary.temp_c ? ` · ${Math.round(primary.temp_c)}°C` : "";
+  const countPart = count > 1 ? ` ×${count}` : "";
+  return {
+    pctText: `${pct.toFixed(1)}%`,
+    pct,
+    hasGpu: true,
+    subText: `${primary.name || "GPU"}${countPart}${tempPart}`,
+    vramPct,
+    vramText: `显存 ${usedGb} / ${totalGb} GB (${vramPct.toFixed(1)}%)`,
+  };
+}
+
+function renderRuntimeMetricsInner(sn) {
+  const entry = globalState.runtimeMetrics[sn] || {};
+  const data = entry.data || null;
+  const loading = globalState.probingMetrics.has(sn);
+  const paused = globalState.metricsPaused.has(sn);
+  const err = entry.error || "";
+  const a = jsArg(sn);
+
+  let statusText = "等待首次采样...";
+  let statusCls = "metrics-sub";
+  if (err && !data) {
+    statusText = `采样失败: ${err}`;
+    statusCls = "metrics-sub is-err";
+  } else if (err && data && entry.updatedAt) {
+    statusText = `上次 ${entry.updatedAt} · 刷新异常`;
+    statusCls = "metrics-sub is-err";
+  } else if (data && entry.updatedAt) {
+    statusText = `${paused ? "已暂停 · " : "5s 实时 · "}更新于 ${entry.updatedAt}`;
+  } else if (loading) {
+    statusText = "正在采集负载数据...";
+  } else if (paused) {
+    statusText = "实时监控已暂停";
+  }
+
+  const cpuPct = data?.cpu?.percent;
+  const cpuTone = metricToneClass(cpuPct);
+  const cpuVal = cpuPct != null ? `${Number(cpuPct).toFixed(1)}%` : "--";
+  const cpuWidth = cpuPct != null ? Math.max(0, Math.min(100, Number(cpuPct))) : 0;
+  const cpuSub = data
+    ? `${data.cpu?.cores ?? "--"} vCPU · 负载 ${data.cpu?.load_1m ?? "--"}${
+        data.memory?.total_gb ? ` · 内存 ${Number(data.memory.used_gb).toFixed(1)}/${Number(data.memory.total_gb).toFixed(1)}G` : ""
+      }`
+    : "等待连接采样";
+
+  const g = formatGpuSummary(data?.gpu);
+  const gpuTone = g.hasGpu ? metricToneClass(g.pct) : "";
+  const vramTone = g.hasGpu ? metricToneClass(g.vramPct) : "";
+
+  const diskPct = data?.disk?.percent;
+  const diskTone = metricToneClass(diskPct);
+  const diskVal = diskPct != null ? `${Number(diskPct).toFixed(1)}%` : "--";
+  const diskWidth = diskPct != null ? Math.max(0, Math.min(100, Number(diskPct))) : 0;
+  const diskSub = data?.disk?.total_gb
+    ? `已用 ${Number(data.disk.used_gb).toFixed(1)} GB / ${Number(data.disk.total_gb).toFixed(1)} GB（余 ${Number(data.disk.free_gb).toFixed(1)} GB）`
+    : "等待连接采样";
+
+  return `
+    <div class="metrics-head">
+      <div class="metrics-title">
+        ${icon("gauge")}
+        <span>负载监视器</span>
+        <span class="${statusCls}" title="${escapeHtml(err || statusText)}">${escapeHtml(statusText)}</span>
+      </div>
+      <div class="metrics-ctrl">
+        <button type="button" class="metrics-toggle ${paused ? "" : "is-live"}" onclick="toggleMetricsLive(${a})" title="${paused ? "开启 5s 实时自动刷新" : "暂停自动刷新"}">
+          ${icon(paused ? "play" : "pause")}<span>${paused ? "已暂停" : "实时监控"}</span>
+        </button>
+        <button type="button" class="btn btn-xs btn-secondary btn-icon" onclick="fetchRuntimeMetrics(${a}, true)" title="立即采样一次" ${loading ? "disabled" : ""}>
+          ${icon(loading ? "loader" : "refresh", loading ? "spin" : "")}
+        </button>
+      </div>
+    </div>
+    <div class="metrics-grid">
+      <div class="metric-item">
+        <div class="metric-top">
+          <span class="metric-name">${icon("cpu")}CPU</span>
+          <span class="metric-val ${cpuTone}">${cpuVal}</span>
+        </div>
+        <div class="metric-bar"><div class="metric-fill ${cpuTone}" style="width: ${cpuWidth}%;"></div></div>
+        <div class="metric-sub" title="${escapeHtml(cpuSub)}">${escapeHtml(cpuSub)}</div>
+      </div>
+      <div class="metric-item">
+        <div class="metric-top">
+          <span class="metric-name">${icon("activity")}GPU</span>
+          <span class="metric-val ${gpuTone}">${g.pctText}</span>
+        </div>
+        <div class="metric-bar"><div class="metric-fill ${gpuTone}" style="width: ${g.hasGpu ? Math.max(0, Math.min(100, g.pct)) : 0}%;"></div></div>
+        ${
+          g.hasGpu
+            ? `<div class="metric-bar is-vram" title="${escapeHtml(g.vramText)}"><div class="metric-fill ${vramTone}" style="width: ${Math.max(0, Math.min(100, g.vramPct))}%;"></div></div>
+               <div class="metric-sub" title="${escapeHtml(`${g.subText} · ${g.vramText}`)}">${escapeHtml(g.vramText)} · ${escapeHtml(g.subText)}</div>`
+            : `<div class="metric-sub">${escapeHtml(g.subText)}</div>`
+        }
+      </div>
+      <div class="metric-item">
+        <div class="metric-top">
+          <span class="metric-name">${icon("drive")}硬盘</span>
+          <span class="metric-val ${diskTone}">${diskVal}</span>
+        </div>
+        <div class="metric-bar"><div class="metric-fill ${diskTone}" style="width: ${diskWidth}%;"></div></div>
+        <div class="metric-sub" title="${escapeHtml(diskSub)}">${escapeHtml(diskSub)}</div>
+      </div>
+    </div>
+  `;
+}
+
+function patchRuntimeMetricsDom(sn) {
+  const box = Array.from(document.querySelectorAll(".runtime-metrics")).find(
+    (el) => el.dataset.metricsSession === sn
+  );
+  if (box) {
+    box.innerHTML = renderRuntimeMetricsInner(sn);
+  }
+}
+
+async function fetchRuntimeMetrics(sn, force = false) {
+  if (!sn || globalState.probingMetrics.has(sn)) return;
+  if (!force && globalState.metricsPaused.has(sn)) return;
+  globalState.probingMetrics.add(sn);
+  patchRuntimeMetricsDom(sn);
+  try {
+    const data = await api("/api/runtimes/metrics", "POST", { session_name: sn });
+    globalState.runtimeMetrics[sn] = {
+      data,
+      error: "",
+      updatedAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+    };
+  } catch (err) {
+    const prev = globalState.runtimeMetrics[sn] || {};
+    globalState.runtimeMetrics[sn] = {
+      data: prev.data || null,
+      error: err.message || "采样失败",
+      updatedAt: prev.updatedAt || "",
+    };
+  } finally {
+    globalState.probingMetrics.delete(sn);
+    patchRuntimeMetricsDom(sn);
+  }
+}
+
+function toggleMetricsLive(sn) {
+  if (!sn) return;
+  if (globalState.metricsPaused.has(sn)) {
+    globalState.metricsPaused.delete(sn);
+    patchRuntimeMetricsDom(sn);
+    fetchRuntimeMetrics(sn, true);
+  } else {
+    globalState.metricsPaused.add(sn);
+    patchRuntimeMetricsDom(sn);
+  }
+}
+
+function isRuntimeMonitorActive(rt) {
+  if (!rt || !rt.adopted || !rt.session_name) return false;
+  const st = String(rt.status || "").toUpperCase();
+  return !st || ["ONLINE", "RUNNING", "READY", "CONNECTED"].some((k) => st.includes(k));
+}
+
+function pollAllRuntimeMetrics(onlyMissing = false) {
+  const runtimes = globalState.overview?.runtimes || [];
+  if (!runtimes.length || document.hidden || anyModalOpen()) return;
+  const onRuntimesTab = document.getElementById("tab-runtimes")?.classList.contains("active");
+  if (!onRuntimesTab) return;
+
+  for (const rt of runtimes) {
+    if (!isRuntimeMonitorActive(rt)) continue;
+    const sn = rt.session_name;
+    if (globalState.metricsPaused.has(sn)) continue;
+    if (onlyMissing && globalState.runtimeMetrics[sn]?.data) continue;
+    fetchRuntimeMetrics(sn, false);
+  }
+}
+
+function syncMetricsPollingForRuntimes(runtimes) {
+  const aliveSet = new Set((runtimes || []).filter((r) => r.adopted && r.session_name).map((r) => r.session_name));
+  for (const key of Object.keys(globalState.runtimeMetrics)) {
+    if (!aliveSet.has(key)) delete globalState.runtimeMetrics[key];
+  }
+  for (const sn of Array.from(globalState.metricsPaused)) {
+    if (!aliveSet.has(sn)) globalState.metricsPaused.delete(sn);
+  }
+
+  const hasMonitorTargets = (runtimes || []).some(isRuntimeMonitorActive);
+  if (!hasMonitorTargets) {
+    if (globalState.metricsTimer) {
+      clearInterval(globalState.metricsTimer);
+      globalState.metricsTimer = null;
+    }
+    return;
+  }
+
+  pollAllRuntimeMetrics(true);
+  if (!globalState.metricsTimer) {
+    globalState.metricsTimer = setInterval(() => pollAllRuntimeMetrics(false), METRICS_POLL_MS);
+  }
+}
+
 function renderRuntimeCard(rt) {
   const sn = rt.session_name;
   const ka = rt.keepalive;
@@ -608,6 +841,7 @@ function renderRuntimeCard(rt) {
         </div>
         <span class="status-dot ${statusClass(rt.status)}">${escapeHtml(rt.status)}</span>
       </div>
+      ${rt.adopted && sn ? `<div class="runtime-metrics" data-metrics-session="${escapeHtml(sn)}">${renderRuntimeMetricsInner(sn)}</div>` : ""}
       <div class="runtime-actions">${actionsHtml}</div>
     </div>
   `;
@@ -1529,6 +1763,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.addEventListener("visibilitychange", () => {
     if (!document.hidden && autoChk.checked && globalState.lastRefreshAt) {
       if (Date.now() - globalState.lastRefreshAt.getTime() > AUTO_REFRESH_MS) refreshOverview(false, false);
+    }
+    if (!document.hidden && typeof pollAllRuntimeMetrics === "function") {
+      pollAllRuntimeMetrics(false);
     }
   });
 

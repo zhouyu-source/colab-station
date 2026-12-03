@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -182,3 +183,142 @@ else:
     res = exec_safe(session_name, py_code, language="python", timeout=20, retries=2)
     res["log_path"] = log_path
     return res
+
+
+_METRICS_REMOTE_SCRIPT = """
+import json
+import os
+import shutil
+import subprocess
+import time
+
+def read_cpu_times():
+    with open("/proc/stat", "r", encoding="utf-8") as f:
+        parts = f.readline().split()
+    vals = [int(x) for x in parts[1:]]
+    idle = vals[3] + (vals[4] if len(vals) > 4 else 0)
+    total = sum(vals)
+    return idle, total
+
+cpu_pct = 0.0
+try:
+    i1, t1 = read_cpu_times()
+    time.sleep(0.3)
+    i2, t2 = read_cpu_times()
+    dt = t2 - t1
+    di = i2 - i1
+    if dt > 0:
+        cpu_pct = max(0.0, min(100.0, (1.0 - (di / dt)) * 100.0))
+except Exception:
+    cpu_pct = 0.0
+
+load_1m = 0.0
+try:
+    load_1m = round(os.getloadavg()[0], 2)
+except Exception:
+    load_1m = 0.0
+
+cores = os.cpu_count() or 1
+
+mem_total_gb = 0.0
+mem_used_gb = 0.0
+mem_pct = 0.0
+try:
+    info = {}
+    with open("/proc/meminfo", "r", encoding="utf-8") as f:
+        for line in f:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                info[k.strip()] = int(v.strip().split()[0])
+    total_kb = info.get("MemTotal", 0)
+    avail_kb = info.get("MemAvailable", info.get("MemFree", 0))
+    if total_kb > 0:
+        used_kb = max(0, total_kb - avail_kb)
+        mem_total_gb = round(total_kb / (1024 * 1024), 2)
+        mem_used_gb = round(used_kb / (1024 * 1024), 2)
+        mem_pct = round(used_kb * 100.0 / total_kb, 1)
+except Exception:
+    pass
+
+mount_path = "/content" if os.path.exists("/content") else "/"
+du = shutil.disk_usage(mount_path)
+gb = 1024 ** 3
+disk_total = round(du.total / gb, 2)
+disk_used = round(du.used / gb, 2)
+disk_free = round(du.free / gb, 2)
+disk_pct = round((du.used * 100.0 / du.total) if du.total else 0.0, 1)
+
+gpus = []
+try:
+    p = subprocess.run(
+        [
+            "nvidia-smi",
+            "--query-gpu=name,utilization.gpu,memory.used,memory.total,temperature.gpu",
+            "--format=csv,noheader,nounits",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if p.returncode == 0 and p.stdout.strip():
+        for row in p.stdout.strip().splitlines():
+            cols = [c.strip() for c in row.split(",")]
+            if len(cols) >= 4:
+                def _num(s):
+                    try:
+                        return float(s)
+                    except Exception:
+                        return 0.0
+                m_used = _num(cols[2])
+                m_total = _num(cols[3])
+                m_pct = round((m_used * 100.0 / m_total) if m_total > 0 else 0.0, 1)
+                temp = _num(cols[4]) if len(cols) >= 5 else None
+                gpus.append({
+                    "name": cols[0],
+                    "util_pct": round(_num(cols[1]), 1),
+                    "mem_used_mb": round(m_used, 1),
+                    "mem_total_mb": round(m_total, 1),
+                    "mem_pct": m_pct,
+                    "temp_c": round(temp, 0) if temp is not None and temp > 0 else None,
+                })
+except Exception:
+    pass
+
+payload = {
+    "collected_at": time.time(),
+    "cpu": {"percent": round(cpu_pct, 1), "cores": cores, "load_1m": load_1m},
+    "memory": {"used_gb": mem_used_gb, "total_gb": mem_total_gb, "percent": mem_pct},
+    "gpu": {"available": bool(gpus), "items": gpus},
+    "disk": {
+        "mount": mount_path,
+        "used_gb": disk_used,
+        "total_gb": disk_total,
+        "free_gb": disk_free,
+        "percent": disk_pct,
+    },
+}
+print("__METRICS_JSON__:" + json.dumps(payload, ensure_ascii=False))
+""".strip()
+
+
+def collect_runtime_metrics(session_name: str) -> dict[str, Any]:
+    """实时采集指定 Colab 运行时的 CPU、GPU、内存与硬盘占用情况。"""
+    clean = str(session_name or "").strip()
+    if not clean:
+        raise ValueError("session_name 不能为空")
+
+    res = exec_safe(clean, _METRICS_REMOTE_SCRIPT, language="python", timeout=15, retries=1)
+    if not res.get("ok"):
+        raise RuntimeError(res.get("stderr") or "采集远端资源负载失败")
+
+    stdout = res.get("stdout") or ""
+    for line in reversed(stdout.splitlines()):
+        s = line.strip()
+        if s.startswith("__METRICS_JSON__:"):
+            raw = s[len("__METRICS_JSON__:") :].strip()
+            data = json.loads(raw)
+            data["session_name"] = clean
+            data["elapsed_sec"] = res.get("elapsed_sec")
+            return data
+
+    raise RuntimeError(f"未能解析远端资源采样结果: {stdout[:200]}")

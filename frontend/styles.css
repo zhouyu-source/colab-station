@@ -633,6 +633,164 @@ code {
   font-size: 12.5px;
 }
 
+/* 运行时负载监视器 */
+.runtime-metrics {
+  margin-top: 14px;
+  padding: 12px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+}
+.metrics-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+.metrics-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.metrics-title .ic {
+  width: 14px;
+  height: 14px;
+  color: var(--primary);
+}
+.metrics-sub {
+  font-size: 11.5px;
+  font-weight: 400;
+  color: var(--muted);
+}
+.metrics-sub.is-err {
+  color: var(--danger);
+}
+.metrics-ctrl {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.metrics-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.14s, border-color 0.14s, color 0.14s;
+}
+.metrics-toggle:hover {
+  border-color: var(--border-strong);
+  background: var(--surface-3);
+}
+.metrics-toggle.is-live {
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 40%, var(--border));
+  background: color-mix(in srgb, var(--accent) 8%, var(--surface));
+}
+.metrics-toggle .ic {
+  width: 12px;
+  height: 12px;
+}
+.metrics-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.metric-item {
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+.metric-top {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+.metric-name {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+}
+.metric-name .ic {
+  width: 13.5px;
+  height: 13.5px;
+  color: var(--muted);
+}
+.metric-val {
+  font-size: 15px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  color: var(--text);
+}
+.metric-val.is-warn {
+  color: var(--warn);
+}
+.metric-val.is-err {
+  color: var(--danger);
+}
+.metric-bar {
+  height: 6px;
+  border-radius: 999px;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+.metric-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--primary), #60a5fa);
+  transition: width 0.35s ease;
+}
+.metric-fill.is-warn {
+  background: linear-gradient(90deg, var(--warn), #fbbf24);
+}
+.metric-fill.is-err {
+  background: linear-gradient(90deg, var(--danger), #f87171);
+}
+.metric-bar.is-vram {
+  height: 4px;
+}
+.metric-bar.is-vram .metric-fill {
+  background: linear-gradient(90deg, #8b5cf6, #a78bfa);
+}
+.metric-bar.is-vram .metric-fill.is-warn {
+  background: linear-gradient(90deg, var(--warn), #fbbf24);
+}
+.metric-bar.is-vram .metric-fill.is-err {
+  background: linear-gradient(90deg, var(--danger), #f87171);
+}
+.metric-sub {
+  font-size: 11.5px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (max-width: 900px) {
+  .metrics-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* 状态点 */
 .status-dot {
   display: inline-flex;
