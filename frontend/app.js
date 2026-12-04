@@ -4,19 +4,26 @@ let globalState = {
   overview: null,
   settings: null,
   presets: [],
+  forwardPresets: [],
   installPollTimer: null,
   provisionPollTimer: null,
   autoRefreshTimer: null,
   metricsTimer: null,
+  syncWatcherTimer: null,
+  eventSource: null,
+  announcedProvisionKeys: new Set(),
+  handledProvisionFinishes: new Set(),
   refreshing: null,
   initialReady: false,
   didAutoRouteUnauth: false,
+  lastStateRevision: null,
   lastRefreshAt: null,
   detectedTunnelUrl: null,
   probingDrive: new Set(),
   probingMetrics: new Set(),
   metricsPaused: new Set(),
   runtimeMetrics: {},
+  provisionLogHeights: {},
 };
 
 const AUTO_REFRESH_MS = 60000;
@@ -27,7 +34,7 @@ const LS_LAST_TAB = "colab_station_last_tab";
 /* ==================== 基础工具 ==================== */
 
 async function api(path, method = "GET", body = null) {
-  const opts = { method, headers: {} };
+  const opts = { method, headers: { "X-Colab-Source": "ui" } };
   if (body !== null) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
@@ -349,6 +356,9 @@ async function refreshOverview(showToast = false, forceEnv = false) {
       const q = forceEnv ? "?force=true" : "";
       const data = await api(`/api/overview${q}`);
       globalState.overview = data;
+      if (typeof data.state_revision === "number") {
+        globalState.lastStateRevision = data.state_revision;
+      }
       globalState.lastRefreshAt = new Date();
       updateLastRefreshText();
       renderOverview(data);
@@ -365,6 +375,152 @@ async function refreshOverview(showToast = false, forceEnv = false) {
     }
   })();
   return globalState.refreshing;
+}
+
+function connectServerEvents() {
+  if (typeof EventSource === "undefined") return;
+  if (globalState.eventSource) {
+    try {
+      globalState.eventSource.close();
+    } catch {}
+    globalState.eventSource = null;
+  }
+
+  const es = new EventSource("/api/events");
+  globalState.eventSource = es;
+
+  const parseMsg = (ev) => {
+    try {
+      return JSON.parse(ev.data);
+    } catch {
+      return null;
+    }
+  };
+
+  es.addEventListener("connected", (ev) => {
+    const msg = parseMsg(ev);
+    const d = msg?.data || {};
+    if (d.provision) {
+      renderProvisionBox(d.provision);
+      const tasks = extractProvisionTasks(d.provision);
+      if (tasks.some((t) => t.running) && !globalState.provisionPollTimer) {
+        globalState.provisionPollTimer = setInterval(pollProvisionStatus, 1500);
+      }
+    }
+    if (
+      typeof d.state_revision === "number" &&
+      globalState.lastStateRevision !== null &&
+      d.state_revision !== globalState.lastStateRevision &&
+      !globalState.refreshing
+    ) {
+      globalState.lastStateRevision = d.state_revision;
+      refreshOverview(false, false);
+    }
+  });
+
+  es.addEventListener("provision", (ev) => {
+    const msg = parseMsg(ev);
+    if (!msg || !msg.data) return;
+    handleProvisionStateUpdate(msg.data, msg.source || "cli");
+  });
+
+  es.addEventListener("state_changed", (ev) => {
+    const msg = parseMsg(ev);
+    if (!msg || !msg.data) return;
+    const d = msg.data;
+    if (typeof d.state_revision === "number") {
+      globalState.lastStateRevision = d.state_revision;
+    }
+    if (msg.source === "ui") return;
+
+    if (d.message) {
+      toast(`[CLI] ${d.message}`);
+    }
+    if ((d.action === "drive_mount" || d.action === "drive_unmount") && d.session_name) {
+      updateCachedDriveState(d.session_name, Boolean(d.mounted));
+      return;
+    }
+    if (d.action === "forward_preset_save" || d.action === "forward_preset_delete") {
+      loadSettingsUI();
+      return;
+    }
+    refreshOverview(false, Boolean(d.force_env));
+  });
+
+  es.addEventListener("metrics_updated", (ev) => {
+    const msg = parseMsg(ev);
+    const d = msg?.data;
+    if (!d || !d.session_name || !d.metrics) return;
+    globalState.runtimeMetrics[d.session_name] = {
+      data: d.metrics,
+      error: "",
+      updatedAt: new Date().toLocaleTimeString("zh-CN", { hour12: false }),
+    };
+    patchRuntimeMetricsDom(d.session_name);
+  });
+
+  es.addEventListener("exec_started", (ev) => {
+    const msg = parseMsg(ev);
+    if (!msg || msg.source === "ui" || !msg.data) return;
+    const { session_name: sn, language, code } = msg.data;
+    const sel = document.getElementById("console-session-select");
+    if (sel && sn && Array.from(sel.options).some((o) => o.value === sn)) sel.value = sn;
+    const langEl = document.getElementById("console-lang");
+    if (langEl && language) langEl.value = language;
+    const codeEl = document.getElementById("console-code");
+    if (codeEl && typeof code === "string") codeEl.value = code;
+    const outEl = document.getElementById("console-output");
+    if (outEl) outEl.textContent = `[CLI 执行中] 正在向 [${sn}] 投递 ${language || "bash"} 代码...`;
+    setConsoleStatus("run", "CLI 执行中", `${sn} — ${language || "bash"}`);
+    toast(`[CLI] 正在 [${sn}] 执行远端指令...`, "info");
+  });
+
+  es.addEventListener("exec_finished", (ev) => {
+    const msg = parseMsg(ev);
+    if (!msg || msg.source === "ui" || !msg.data) return;
+    const { session_name: sn, language, result, error } = msg.data;
+    const outEl = document.getElementById("console-output");
+    if (error) {
+      if (outEl) outEl.textContent = `[CLI 执行异常]\n${error}`;
+      setConsoleStatus("err", "执行失败", `${sn} — ${language || "bash"}`);
+      toast(`[CLI] 指令执行失败: ${error}`, "err");
+      return;
+    }
+    if (result) {
+      const header = `=== [CLI] ${result.ok ? "执行成功" : "执行失败"} (耗时 ${result.elapsed_sec}s, 尝试 ${result.attempts} 次) ===\n`;
+      if (outEl) {
+        outEl.textContent = header + (result.stdout || "") + (result.stderr ? `\n[STDERR]\n${result.stderr}` : "");
+        outEl.scrollTop = outEl.scrollHeight;
+      }
+      setConsoleStatus(result.ok ? "ok" : "err", result.ok ? `成功 · ${result.elapsed_sec}s` : "执行失败", `${sn} — ${language || "bash"}`);
+      if (result.detected_tunnel_url) setDetectedTunnel(result.detected_tunnel_url);
+      toast(`[CLI] [${sn}] 指令执行${result.ok ? "完成" : "失败"}`, result.ok ? "ok" : "warn");
+    }
+  });
+}
+
+async function checkExternalServerSync() {
+  if (!globalState.initialReady || document.hidden || globalState.refreshing || globalState.provisionPollTimer) return;
+  try {
+    const snap = await api("/api/runtimes/provision-status");
+    const tasks = extractProvisionTasks(snap);
+    if (tasks.some((t) => t.running)) {
+      renderProvisionBox(snap);
+      if (!globalState.provisionPollTimer) {
+        globalState.provisionPollTimer = setInterval(pollProvisionStatus, 1500);
+      }
+      return;
+    }
+    if (
+      snap &&
+      typeof snap.state_revision === "number" &&
+      globalState.lastStateRevision !== null &&
+      snap.state_revision !== globalState.lastStateRevision
+    ) {
+      globalState.lastStateRevision = snap.state_revision;
+      await refreshOverview(false, false);
+    }
+  } catch {}
 }
 
 function setupAutoRefresh(enabled) {
@@ -454,9 +610,15 @@ function renderOverview(data) {
   document.getElementById("kpi-ssh").textContent =
     `SSH: ${env.ssh_installed ? "已就绪" : "缺失"} · 密钥: ${env.ssh_key_exists ? "正常" : "缺失"}`;
 
-  if (data.provision && data.provision.status && data.provision.status !== "idle") {
+  if (data.provision) {
+    const tasks = extractProvisionTasks(data.provision);
+    tasks.forEach((t) => {
+      if (!t.running && t.task_id) {
+        globalState.handledProvisionFinishes.add(`${t.task_id}:${t.finished_seq ?? 0}:${t.status}`);
+      }
+    });
     renderProvisionBox(data.provision);
-    if (data.provision.running && !globalState.provisionPollTimer) {
+    if (tasks.some((t) => t.running) && !globalState.provisionPollTimer) {
       globalState.provisionPollTimer = setInterval(pollProvisionStatus, 1500);
     }
   }
@@ -576,7 +738,28 @@ function metricToneClass(pct) {
   return "";
 }
 
-function formatGpuSummary(gpu) {
+function compactMetricError(raw) {
+  const s = String(raw || "")
+    .replace(/[╭╮╰╯│┃─━┌┐└┘├┤┬┴┼]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!s) return "采样失败";
+  const m = s.match(/([A-Za-z_][A-Za-z0-9_.]*(?:Error|Exception|Exit|Timeout)\s*:[^]*)$/);
+  const text = m ? m[1].trim() : s;
+  return text.length > 96 ? `${text.slice(0, 93)}...` : text;
+}
+
+function formatGpuSummary(gpu, hasData = false) {
+  if (!hasData) {
+    return {
+      pctText: "--",
+      pct: 0,
+      hasGpu: false,
+      subText: "等待连接采样",
+      vramPct: 0,
+      vramText: "",
+    };
+  }
   if (!gpu || !gpu.available || !Array.isArray(gpu.items) || !gpu.items.length) {
     return {
       pctText: "--",
@@ -616,7 +799,7 @@ function renderRuntimeMetricsInner(sn) {
   let statusText = "等待首次采样...";
   let statusCls = "metrics-sub";
   if (err && !data) {
-    statusText = `采样失败: ${err}`;
+    statusText = `采样失败: ${compactMetricError(err)}`;
     statusCls = "metrics-sub is-err";
   } else if (err && data && entry.updatedAt) {
     statusText = `上次 ${entry.updatedAt} · 刷新异常`;
@@ -639,7 +822,7 @@ function renderRuntimeMetricsInner(sn) {
       }`
     : "等待连接采样";
 
-  const g = formatGpuSummary(data?.gpu);
+  const g = formatGpuSummary(data?.gpu, Boolean(data));
   const gpuTone = g.hasGpu ? metricToneClass(g.pct) : "";
   const vramTone = g.hasGpu ? metricToneClass(g.vramPct) : "";
 
@@ -820,7 +1003,13 @@ function renderRuntimeCard(rt) {
       <button class="btn btn-danger" onclick="actionStopRuntime(${a}, this)">${icon("stop")}销毁实例</button>
     `;
   } else {
-    actionsHtml = `<div class="runtime-note">${icon("info", "ic-sm")}此为网页端或外部创建的未命名实例，如需释放请点击右上角「销毁所有实例」。</div>`;
+    const epArg = jsArg(rt.endpoint || "");
+    const hwArg = jsArg(rt.hardware || "");
+    actionsHtml = `
+      <div class="runtime-note">${icon("info", "ic-sm")}此为网页端或外部创建的未命名实例，接管后可使用 SSH 终端、负载监视与端口转发。</div>
+      <span class="spacer"></span>
+      <button class="btn btn-primary" onclick="actionAdoptExternal(${epArg}, ${hwArg}, this)">${icon("link")}接管实例</button>
+    `;
   }
 
   return `
@@ -1127,6 +1316,61 @@ async function actionOpenSsh(sn, btn) {
   });
 }
 
+function buildAdoptSuggestedName(endpoint, hardware) {
+  const prefix = (gpuInfo(hardware).short || "RT").toUpperCase();
+  const suffixRaw = String(endpoint || "").replace(/[^A-Za-z0-9]/g, "").slice(-4).toUpperCase();
+  const used = new Set((globalState.overview?.runtimes || []).map((r) => String(r.session_name || "").toUpperCase()));
+  if (suffixRaw.length === 4 && !used.has(`${prefix}-${suffixRaw}`)) {
+    return `${prefix}-${suffixRaw}`;
+  }
+  const chars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+  for (let i = 0; i < 16; i += 1) {
+    let code = "";
+    for (let j = 0; j < 4; j += 1) code += chars[Math.floor(Math.random() * chars.length)];
+    const candidate = `${prefix}-${code}`;
+    if (!used.has(candidate)) return candidate;
+  }
+  return `${prefix}-${Date.now().toString(36).slice(-4).toUpperCase()}`;
+}
+
+async function actionAdoptExternal(endpoint, hardware, btn) {
+  const defaultName = buildAdoptSuggestedName(endpoint, hardware);
+  const inputName = await promptDialog({
+    title: "接管外部运行时",
+    label: "设置接管后的本地会话名称",
+    placeholder: "例如 L4-ABCD 或 CPU-0VCJ",
+    value: defaultName,
+    okText: "确认接管",
+  });
+  if (inputName === null) return;
+  const sessionName = inputName.trim();
+  if (!sessionName) {
+    toast("会话名称不能为空", "warn");
+    return;
+  }
+  const existing = (globalState.overview?.runtimes || []).find(
+    (r) => r.adopted && String(r.session_name || "").toLowerCase() === sessionName.toLowerCase()
+  );
+  if (existing) {
+    toast(`会话名称 [${sessionName}] 已被其他实例占用，请换一个名称`, "warn");
+    return;
+  }
+
+  await withBusy(btn, async () => {
+    try {
+      await api("/api/runtimes/adopt", "POST", {
+        session_name: sessionName,
+        endpoint: endpoint || null,
+        gpu: hardware || null,
+      });
+      toast(`已接管外部实例 [${sessionName}]`);
+      await refreshOverview(false, false);
+    } catch (err) {
+      toast(`接管实例失败: ${err.message}`, "err");
+    }
+  });
+}
+
 function updateCachedDriveState(sn, mounted) {
   const list = globalState.overview?.runtimes || [];
   let changed = false;
@@ -1192,8 +1436,9 @@ async function actionStopRuntime(sn, btn) {
   if (!ok) return;
   await withBusy(btn, async () => {
     try {
-      await api("/api/runtimes/stop", "POST", { session_name: sn });
-      toast(`已销毁实例 [${sn}]`);
+      const res = await api("/api/runtimes/stop", "POST", { session_name: sn });
+      const closedCount = Array.isArray(res?.closed_forwards) ? res.closed_forwards.length : 0;
+      toast(closedCount > 0 ? `已销毁实例 [${sn}]，并自动关闭 ${closedCount} 条端口转发` : `已销毁实例 [${sn}]`);
       await refreshOverview();
     } catch (err) {
       toast(`销毁失败: ${err.message}`, "err");
@@ -1224,8 +1469,104 @@ function jumpToConsole(sn) {
   setTimeout(() => document.getElementById("console-code").focus(), 60);
 }
 
+function renderForwardPresets() {
+  const el = document.getElementById("fw-quick-ports");
+  if (!el) return;
+  const list = globalState.forwardPresets || [];
+  const curRemote = Number(document.getElementById("fw-remote-port")?.value || 0);
+  const curLocal = Number(document.getElementById("fw-local-port")?.value || 0);
+  if (!list.length) {
+    el.innerHTML = '<span class="muted" style="font-size:12px;">暂无常用配置，点击右上角「+ 添加转发配置」新建。</span>';
+    return;
+  }
+  el.innerHTML = list
+    .map((p, idx) => {
+      const rp = Number(p.remote_port);
+      const lp = Number(p.local_port);
+      const active = rp === curRemote && lp === curLocal ? "is-active" : "";
+      const note = String(p.note || "").trim();
+      const portText = `${rp} → ${lp}`;
+      const noteHtml = note ? `<span class="quick-port-note">· ${escapeHtml(note)}</span>` : "";
+      const tip = `${note ? `${note}：` : ""}远端 ${rp} 映射到本地 ${lp}`;
+      const idArg = jsArg(p.id || "");
+      return `
+        <div class="quick-port-chip ${active}" title="${escapeHtml(tip)}">
+          <button type="button" class="quick-port-main" onclick="selectForwardPreset(${idx})">
+            <span>${escapeHtml(portText)}</span>${noteHtml}
+          </button>
+          <button type="button" class="quick-port-del" onclick="deleteForwardPreset(${idArg}, event)" title="删除该常用配置">×</button>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function selectForwardPreset(idx) {
+  const p = (globalState.forwardPresets || [])[idx];
+  if (!p) return;
+  const rpEl = document.getElementById("fw-remote-port");
+  const lpEl = document.getElementById("fw-local-port");
+  if (rpEl) rpEl.value = p.remote_port;
+  if (lpEl) lpEl.value = p.local_port;
+  renderForwardPresets();
+}
+
+function toggleAddForwardPreset(forceOpen = null) {
+  const box = document.getElementById("fw-add-preset-box");
+  if (!box) return;
+  const show = forceOpen === null ? box.classList.contains("hidden") : Boolean(forceOpen);
+  box.classList.toggle("hidden", !show);
+  if (show) {
+    const noteEl = document.getElementById("fw-preset-note");
+    const rpEl = document.getElementById("fw-preset-remote");
+    const lpEl = document.getElementById("fw-preset-local");
+    if (noteEl) noteEl.value = "";
+    if (rpEl) rpEl.value = document.getElementById("fw-remote-port")?.value || "";
+    if (lpEl) lpEl.value = document.getElementById("fw-local-port")?.value || "";
+    setTimeout(() => noteEl?.focus(), 20);
+  }
+}
+
+async function saveForwardPreset() {
+  const note = (document.getElementById("fw-preset-note")?.value || "").trim();
+  const remote_port = Number(document.getElementById("fw-preset-remote")?.value);
+  const local_port = Number(document.getElementById("fw-preset-local")?.value);
+  const valid = (p) => Number.isInteger(p) && p >= 1 && p <= 65535;
+  if (!valid(remote_port) || !valid(local_port)) {
+    return toast("远端端口和本地端口需为 1 – 65535 之间的整数", "warn");
+  }
+  try {
+    const list = await api("/api/forward-presets", "POST", { note, remote_port, local_port });
+    globalState.forwardPresets = list || [];
+    const rpEl = document.getElementById("fw-remote-port");
+    const lpEl = document.getElementById("fw-local-port");
+    if (rpEl) rpEl.value = remote_port;
+    if (lpEl) lpEl.value = local_port;
+    toggleAddForwardPreset(false);
+    renderForwardPresets();
+    toast("已添加常用端口配置");
+  } catch (err) {
+    toast(`保存失败: ${err.message}`, "err");
+  }
+}
+
+async function deleteForwardPreset(id, ev) {
+  if (ev) ev.stopPropagation();
+  if (!id) return;
+  try {
+    const list = await api(`/api/forward-presets/${encodeURIComponent(id)}`, "DELETE");
+    globalState.forwardPresets = list || [];
+    renderForwardPresets();
+    toast("已删除常用端口配置");
+  } catch (err) {
+    toast(`删除失败: ${err.message}`, "err");
+  }
+}
+
 function openForwardModal(sn) {
   document.getElementById("fw-session-name").value = sn;
+  toggleAddForwardPreset(false);
+  renderForwardPresets();
   openModal("modal-forward");
   setTimeout(() => document.getElementById("fw-remote-port").select(), 40);
 }
@@ -1250,73 +1591,213 @@ async function openForwardUrl(localPort) {
   }
 }
 
-/* ==================== 运行时异步申请与提醒 ==================== */
+/* ==================== 运行时异步申请与提醒（支持多任务并行） ==================== */
 
-function setProvisionProgress(state, pct) {
-  const wrap = document.getElementById("provision-progress");
-  const bar = document.getElementById("provision-progress-bar");
-  if (!wrap || !bar) return;
-  wrap.className = `progress ${state}`;
-  bar.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+function extractProvisionTasks(prov) {
+  if (!prov) return [];
+  if (Array.isArray(prov.tasks)) {
+    return prov.tasks.filter((t) => t && t.status && t.status !== "idle" && !t.dismissed);
+  }
+  if (Array.isArray(prov)) {
+    return prov.filter((t) => t && t.status && t.status !== "idle" && !t.dismissed);
+  }
+  if (prov.status && prov.status !== "idle" && !prov.dismissed) {
+    return [prov];
+  }
+  return [];
+}
+
+function getProvisionCardMeta(prov) {
+  const tid = prov.task_id || "";
+  const tidArg = jsArg(tid);
+  const logsText = (prov.logs || []).join("\n") || "准备中...";
+
+  let badgeClass = "badge";
+  let badgeHtml = "等待中";
+  let titleText = `正在申请运行时 [${prov.session_name}]`;
+  let actionsHtml = "";
+  let progClass = "progress";
+  let progPct = 100;
+
+  if (prov.status === "running") {
+    badgeClass = "badge badge-warn";
+    badgeHtml = `${icon("loader", "spin ic-sm")}尝试 ${escapeHtml(prov.attempt)}/${escapeHtml(prov.max_retries)}`;
+    titleText = `正在申请运行时 [${prov.session_name}] · 目标 ${prov.requested_spec || ""}`;
+    actionsHtml = `<button class="btn btn-sm btn-danger" onclick="cancelProvision(${tidArg}, this)">${icon("stop")}取消申请</button>`;
+    const max = Number(prov.max_retries) || 1;
+    const cur = Number(prov.attempt) || 0;
+    progClass = "progress is-running";
+    progPct = Math.max(8, Math.min(100, (cur / max) * 100));
+  } else if (prov.status === "success") {
+    const res = prov.result || {};
+    const sn = res.session_name || prov.session_name;
+    const a = jsArg(sn);
+    badgeClass = "badge badge-ok";
+    badgeHtml = `${icon("check-circle", "ic-sm")}创建成功`;
+    titleText = `[${sn}] 已就绪 · ${res.hardware || ""} ${res.shape || ""}`;
+    actionsHtml = `
+      <button class="btn btn-sm btn-primary" onclick="actionOpenSsh(${a}, this)">${icon("terminal")}SSH 终端</button>
+      <button class="btn btn-sm btn-ghost" onclick="dismissProvisionBox(${tidArg})">关闭</button>
+    `;
+    progClass = "progress is-ok";
+  } else if (prov.status === "cancelled") {
+    badgeClass = "badge";
+    badgeHtml = "已取消";
+    titleText = `已取消申请 [${prov.session_name}]`;
+    actionsHtml = `<button class="btn btn-sm btn-ghost" onclick="dismissProvisionBox(${tidArg})">关闭</button>`;
+    progClass = "progress";
+  } else {
+    badgeClass = "badge badge-err";
+    badgeHtml = `${icon("x-circle", "ic-sm")}申请失败`;
+    titleText = prov.error || `申请 [${prov.session_name}] 失败`;
+    actionsHtml = `<button class="btn btn-sm btn-ghost" onclick="dismissProvisionBox(${tidArg})">关闭</button>`;
+    progClass = "progress is-err";
+  }
+
+  return { tid, logsText, badgeClass, badgeHtml, titleText, actionsHtml, progClass, progPct };
+}
+
+function renderSingleProvisionCard(prov) {
+  const m = getProvisionCardMeta(prov);
+  const savedH = globalState.provisionLogHeights[m.tid] || "";
+  const styleExtra = savedH ? `margin-top: 12px; height: ${escapeHtml(savedH)};` : "margin-top: 12px;";
+
+  return `
+    <div class="panel-card provision-card" data-task-id="${escapeHtml(m.tid)}" data-status="${escapeHtml(prov.status || "")}">
+      <div class="runtime-card-top">
+        <div class="runtime-title">
+          <span class="${m.badgeClass} provision-badge">${m.badgeHtml}</span>
+          <span class="provision-title-text">${escapeHtml(m.titleText)}</span>
+        </div>
+        <div class="btn-group provision-actions">${m.actionsHtml}</div>
+      </div>
+      <div class="${m.progClass} provision-progress"><div class="progress-bar provision-progress-bar" style="width: ${m.progPct}%;"></div></div>
+      <pre class="terminal-output standalone provision-logs" style="${styleExtra}">${escapeHtml(m.logsText)}</pre>
+    </div>
+  `;
 }
 
 function renderProvisionBox(prov) {
-  const box = document.getElementById("provision-box");
-  if (!prov || prov.status === "idle") {
-    box.classList.add("hidden");
+  const listEl = document.getElementById("provision-list");
+  if (!listEl) return;
+
+  listEl.querySelectorAll(".provision-card").forEach((card) => {
+    const tid = card.dataset.taskId || "";
+    const pre = card.querySelector(".provision-logs");
+    if (tid && pre && pre.style.height) {
+      globalState.provisionLogHeights[tid] = pre.style.height;
+    }
+  });
+
+  const tasks = extractProvisionTasks(prov);
+  if (!tasks.length) {
+    listEl.innerHTML = "";
+    listEl.classList.add("hidden");
     return;
   }
-  box.classList.remove("hidden");
-  const badge = document.getElementById("provision-badge");
-  const title = document.getElementById("provision-title");
-  const actions = document.getElementById("provision-actions");
-  const logsEl = document.getElementById("provision-logs");
+  listEl.classList.remove("hidden");
 
-  logsEl.textContent = (prov.logs || []).join("\n") || "准备中...";
-  logsEl.scrollTop = logsEl.scrollHeight;
+  const existingCards = Array.from(listEl.querySelectorAll(".provision-card"));
+  const sameOrder =
+    existingCards.length === tasks.length &&
+    existingCards.every((el, idx) => (el.dataset.taskId || "") === (tasks[idx].task_id || ""));
 
-  if (prov.status === "running") {
-    badge.className = "badge badge-warn";
-    badge.innerHTML = `${icon("loader", "spin ic-sm")}尝试 ${escapeHtml(prov.attempt)}/${escapeHtml(prov.max_retries)}`;
-    title.textContent = `正在申请运行时 [${prov.session_name}] · 目标 ${prov.requested_spec}`;
-    actions.innerHTML = `<button class="btn btn-sm btn-danger" onclick="cancelProvision(this)">${icon("stop")}取消申请</button>`;
-    const max = Number(prov.max_retries) || 1;
-    const cur = Number(prov.attempt) || 0;
-    setProvisionProgress("is-running", Math.max(8, (cur / max) * 100));
-  } else if (prov.status === "success") {
-    const res = prov.result || {};
-    const a = jsArg(res.session_name || prov.session_name);
-    badge.className = "badge badge-ok";
-    badge.innerHTML = `${icon("check-circle", "ic-sm")}创建成功`;
-    title.textContent = `[${res.session_name || prov.session_name}] 已就绪 · ${res.hardware || ""} ${res.shape || ""}`;
-    actions.innerHTML = `
-      <button class="btn btn-sm btn-primary" onclick="actionOpenSsh(${a}, this)">${icon("terminal")}SSH 终端</button>
-      <button class="btn btn-sm btn-ghost" onclick="dismissProvisionBox()">关闭</button>
-    `;
-    setProvisionProgress("is-ok", 100);
-  } else if (prov.status === "cancelled") {
-    badge.className = "badge";
-    badge.textContent = "已取消";
-    title.textContent = `已取消申请 [${prov.session_name}]`;
-    actions.innerHTML = `<button class="btn btn-sm btn-ghost" onclick="dismissProvisionBox()">关闭</button>`;
-    setProvisionProgress("", 100);
-  } else {
-    badge.className = "badge badge-err";
-    badge.innerHTML = `${icon("x-circle", "ic-sm")}申请失败`;
-    title.textContent = prov.error || `申请 [${prov.session_name}] 失败`;
-    actions.innerHTML = `<button class="btn btn-sm btn-ghost" onclick="dismissProvisionBox()">关闭</button>`;
-    setProvisionProgress("is-err", 100);
+  if (sameOrder) {
+    existingCards.forEach((card, idx) => {
+      const t = tasks[idx];
+      const m = getProvisionCardMeta(t);
+      const badge = card.querySelector(".provision-badge");
+      if (badge) {
+        badge.className = `${m.badgeClass} provision-badge`;
+        badge.innerHTML = m.badgeHtml;
+      }
+      const titleEl = card.querySelector(".provision-title-text");
+      if (titleEl && titleEl.textContent !== m.titleText) {
+        titleEl.textContent = m.titleText;
+      }
+      const actionsEl = card.querySelector(".provision-actions");
+      if (actionsEl && card.dataset.status !== (t.status || "")) {
+        actionsEl.innerHTML = m.actionsHtml;
+        card.dataset.status = t.status || "";
+      }
+      const prog = card.querySelector(".provision-progress");
+      const bar = card.querySelector(".provision-progress-bar");
+      if (prog) prog.className = `${m.progClass} provision-progress`;
+      if (bar) bar.style.width = `${m.progPct}%`;
+      const logsEl = card.querySelector(".provision-logs");
+      if (logsEl && logsEl.textContent !== m.logsText) {
+        logsEl.textContent = m.logsText;
+        logsEl.scrollTop = logsEl.scrollHeight;
+      }
+    });
+    return;
+  }
+
+  listEl.innerHTML = tasks.map(renderSingleProvisionCard).join("");
+  listEl.querySelectorAll(".terminal-output").forEach((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+}
+
+function handleProvisionStateUpdate(prov, source = "ui") {
+  const tasks = extractProvisionTasks(prov);
+  renderProvisionBox(prov);
+  const isExternal = Boolean(source && source !== "ui");
+  let newlyFinished = false;
+
+  for (const t of tasks) {
+    const tid = t.task_id || t.session_name || "";
+    if (t.running) {
+      if (isExternal) {
+        const key = `${tid}|${t.session_name}`;
+        if (!globalState.announcedProvisionKeys.has(key)) {
+          globalState.announcedProvisionKeys.add(key);
+          if (!anyModalOpen()) switchTab("runtimes");
+          toast(`[CLI] 正在申请运行时 [${t.session_name}] (${t.requested_spec || ""})`, "info");
+        }
+      }
+      continue;
+    }
+
+    const finKey = `${tid}:${t.finished_seq ?? 0}:${t.status}`;
+    if (!globalState.handledProvisionFinishes.has(finKey)) {
+      globalState.handledProvisionFinishes.add(finKey);
+      newlyFinished = true;
+      const prefix = isExternal ? "[CLI] " : "";
+      if (t.status === "success") {
+        toast(`${prefix}运行时 [${t.session_name}] 创建成功！`);
+      } else if (t.status === "error") {
+        toast(`${prefix}运行时 [${t.session_name}] 创建失败: ${t.error}`, "err");
+      }
+    }
+  }
+
+  const anyRunning = tasks.some((t) => Boolean(t.running));
+  if (!anyRunning && globalState.provisionPollTimer) {
+    clearInterval(globalState.provisionPollTimer);
+    globalState.provisionPollTimer = null;
+  } else if (anyRunning && !globalState.provisionPollTimer) {
+    globalState.provisionPollTimer = setInterval(pollProvisionStatus, 1500);
+  }
+
+  if (newlyFinished) {
+    refreshOverview(false, false);
   }
 }
 
-function dismissProvisionBox() {
-  document.getElementById("provision-box").classList.add("hidden");
+async function dismissProvisionBox(taskId = "") {
+  try {
+    const res = await api("/api/runtimes/provision-dismiss", "POST", taskId ? { task_id: taskId } : {});
+    renderProvisionBox(res);
+  } catch (err) {
+    toast(err.message, "err");
+  }
 }
 
-async function cancelProvision(btn) {
+async function cancelProvision(taskId, btn) {
   await withBusy(btn, async () => {
     try {
-      await api("/api/runtimes/provision-cancel", "POST");
+      await api("/api/runtimes/provision-cancel", "POST", taskId ? { task_id: taskId } : {});
       toast("已发送取消请求", "info");
     } catch (err) {
       toast(err.message, "err");
@@ -1327,17 +1808,7 @@ async function cancelProvision(btn) {
 async function pollProvisionStatus() {
   try {
     const prov = await api("/api/runtimes/provision-status");
-    renderProvisionBox(prov);
-    if (!prov.running && globalState.provisionPollTimer) {
-      clearInterval(globalState.provisionPollTimer);
-      globalState.provisionPollTimer = null;
-      if (prov.status === "success") {
-        toast(`运行时 [${prov.session_name}] 创建成功！`);
-      } else if (prov.status === "error") {
-        toast(`运行时创建失败: ${prov.error}`, "err");
-      }
-      await refreshOverview();
-    }
+    handleProvisionStateUpdate(prov, "ui");
   } catch {}
 }
 
@@ -1431,6 +1902,7 @@ async function loadSettingsUI() {
   const cfg = await api("/api/settings");
   globalState.settings = cfg;
   globalState.presets = cfg.preset_scripts || [];
+  globalState.forwardPresets = cfg.forward_presets || [];
   applyTheme(cfg.theme || "light");
   document.getElementById("set-colab-exe").value = cfg.colab_exe || "";
   document.getElementById("set-proxy-url").value = cfg.proxy_url || "";
@@ -1440,6 +1912,7 @@ async function loadSettingsUI() {
   const authSel = document.getElementById("set-browser-authuser");
   if (authSel) authSel.value = cfg.browser_authuser || "";
   renderPresets();
+  renderForwardPresets();
 }
 
 async function switchAccount(name, btn) {
@@ -1767,6 +2240,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (!document.hidden && typeof pollAllRuntimeMetrics === "function") {
       pollAllRuntimeMetrics(false);
     }
+    if (!document.hidden) {
+      checkExternalServerSync();
+    }
   });
 
   // 通用确认 / 输入弹窗
@@ -2074,21 +2550,20 @@ document.addEventListener("DOMContentLoaded", async () => {
       renderProvisionBox(prov);
       switchTab("runtimes");
       toast(`已开始申请 ${hwCode} 运行时 [${session_name}]`, "info");
-      if (globalState.provisionPollTimer) clearInterval(globalState.provisionPollTimer);
-      globalState.provisionPollTimer = setInterval(pollProvisionStatus, 1500);
+      if (!globalState.provisionPollTimer) {
+        globalState.provisionPollTimer = setInterval(pollProvisionStatus, 1500);
+      }
     } catch (err) {
       toast(`启动申请失败: ${err.message}`, "err");
     }
   });
 
-  // 端口转发弹窗：常用端口快捷填充
-  document.querySelectorAll("#modal-forward .quick-ports [data-port]").forEach((b) => {
-    b.addEventListener("click", () => {
-      const port = Number(b.dataset.port);
-      document.getElementById("fw-remote-port").value = port;
-      document.getElementById("fw-local-port").value = port + 10000 <= 65535 ? port + 10000 : port;
-    });
-  });
+  // 端口转发弹窗：常用端口自定义增删与输入框联动
+  document.getElementById("btn-toggle-add-fw-preset")?.addEventListener("click", () => toggleAddForwardPreset());
+  document.getElementById("btn-cancel-fw-preset")?.addEventListener("click", () => toggleAddForwardPreset(false));
+  document.getElementById("btn-save-fw-preset")?.addEventListener("click", saveForwardPreset);
+  document.getElementById("fw-remote-port")?.addEventListener("input", renderForwardPresets);
+  document.getElementById("fw-local-port")?.addEventListener("input", renderForwardPresets);
 
   document.getElementById("btn-confirm-forward").addEventListener("click", async () => {
     const session_name = document.getElementById("fw-session-name").value;
@@ -2271,4 +2746,8 @@ document.addEventListener("DOMContentLoaded", async () => {
     toast(`加载设置失败: ${err.message}`, "err");
   }
   await refreshOverview(false, false);
+  connectServerEvents();
+  if (!globalState.syncWatcherTimer) {
+    globalState.syncWatcherTimer = setInterval(checkExternalServerSync, 5000);
+  }
 });

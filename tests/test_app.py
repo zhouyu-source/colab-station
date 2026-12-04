@@ -131,16 +131,42 @@ def test_remove_account_executes_force_flag():
 
 def test_removed_endpoints_return_404():
     client = TestClient(app)
-    res_adopt = client.post("/api/runtimes/adopt", json={"session_name": "x", "endpoint": "e"})
     res_comfy = client.post("/api/comfy/sync-url", json={"url": "http://127.0.0.1:8188"})
     res_test_notify = client.post("/api/runtimes/test-notify")
     res_bg = client.post("/api/exec/background", json={"session_name": "x", "command": "ls"})
     res_tail = client.post("/api/exec/tail", json={"session_name": "x"})
-    assert res_adopt.status_code == 404
     assert res_comfy.status_code == 404
     assert res_test_notify.status_code == 404
     assert res_bg.status_code == 404
     assert res_tail.status_code == 404
+
+
+def test_adopt_runtime_endpoint_and_card_action():
+    client = TestClient(app)
+    bad = client.post("/api/runtimes/adopt", json={"session_name": "   ", "endpoint": "m-s-abc"})
+    assert bad.status_code == 400
+
+    with patch("backend.server.colab_bridge.adopt_runtime") as mock_adopt:
+        mock_adopt.return_value = {
+            "adopted": True,
+            "session_name": "CPU-0VCJ",
+            "endpoint": "m-s-usw3b6-2wj395fpw0vcj",
+            "accelerator": "NONE",
+            "shape": "STANDARD",
+        }
+        res = client.post(
+            "/api/runtimes/adopt",
+            json={"session_name": "CPU-0VCJ", "endpoint": "m-s-usw3b6-2wj395fpw0vcj", "gpu": "CPU"},
+        )
+    assert res.status_code == 200
+    body = res.json()
+    assert body["ok"] is True
+    assert body["data"]["session_name"] == "CPU-0VCJ"
+    mock_adopt.assert_called_once_with(session_name="CPU-0VCJ", endpoint="m-s-usw3b6-2wj395fpw0vcj", gpu="CPU")
+
+    js = (PROJECT_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
+    assert "actionAdoptExternal" in js
+    assert "接管实例" in js
 
 
 def test_windows_notification_has_default_sound():
@@ -266,7 +292,8 @@ def test_frontend_removed_comfy_and_adopt_and_supports_light_theme():
     assert "认领" not in js
     assert "ComfyUI" not in html
     assert "comfy" not in js.lower()
-    assert "/api/runtimes/adopt" not in js
+    assert "/api/runtimes/adopt" in js
+    assert "actionAdoptExternal" in js
     assert "/api/comfy/" not in js
     assert "openAdoptModal" not in html and "openAdoptModal" not in js
     assert "btn-test-notify" not in html and "btn-test-notify" not in js
@@ -671,3 +698,636 @@ def test_collect_runtime_metrics_and_endpoint():
     assert "pollAllRuntimeMetrics" in js
     assert ".runtime-metrics" in css
     assert ".metrics-grid" in css
+
+
+def test_agent_cli_commands_json_and_errors(capsys):
+    from backend import cli
+
+    # --json 支持放在子命令之前或之后
+    rc1 = cli.main(["schema", "--json"])
+    out1 = json.loads(capsys.readouterr().out)
+    assert rc1 == 0
+    assert out1["ok"] is True
+    assert any("metrics" in c["cmd"] for c in out1["data"]["commands"])
+
+    rc2 = cli.main(["--json", "schema"])
+    out2 = json.loads(capsys.readouterr().out)
+    assert rc2 == 0 and out2["ok"] is True
+
+    # 测试 runtimes list / adopt / metrics / exec JSON 结构化返回
+    with patch("backend.cli.colab_bridge.list_runtimes", return_value=[{"session_name": "L4-ABCD", "hardware": "NVIDIA L4"}]):
+        rc3 = cli.main(["runtimes", "list", "--json"])
+    out3 = json.loads(capsys.readouterr().out)
+    assert rc3 == 0 and out3["ok"] is True
+    assert out3["data"][0]["session_name"] == "L4-ABCD"
+
+    with (
+        patch("backend.cli._is_server_alive", return_value=False),
+        patch("backend.cli.colab_bridge.adopt_runtime", return_value={"adopted": True, "session_name": "CPU-0VCJ"}) as mock_adopt,
+    ):
+        rc4 = cli.main(["runtimes", "adopt", "--name", "CPU-0VCJ", "--endpoint", "m-s-0vcj", "--gpu", "CPU", "--json"])
+    out4 = json.loads(capsys.readouterr().out)
+    assert rc4 == 0 and out4["ok"] is True
+    mock_adopt.assert_called_once_with(session_name="CPU-0VCJ", endpoint="m-s-0vcj", gpu="CPU")
+
+    with (
+        patch("backend.cli._is_server_alive", return_value=False),
+        patch("backend.cli.safe_exec.collect_runtime_metrics", return_value={"session_name": "L4-ABCD", "cpu": {"percent": 15.0}}),
+    ):
+        rc5 = cli.main(["metrics", "L4-ABCD", "--json"])
+    out5 = json.loads(capsys.readouterr().out)
+    assert rc5 == 0 and out5["data"]["cpu"]["percent"] == 15.0
+
+    # 执行失败时返回结构化 error JSON 与非 0 退出码
+    with (
+        patch("backend.cli._is_server_alive", return_value=False),
+        patch("backend.cli.safe_exec.exec_safe", return_value={"ok": False, "returncode": 1, "stderr": "boom"}),
+    ):
+        rc_err = cli.main(["exec", "L4-ABCD", "-c", "false", "--json"])
+    out_err = json.loads(capsys.readouterr().out)
+    assert rc_err == 1
+    assert out_err["ok"] is False
+    assert "boom" in out_err["error"]
+
+
+def test_state_revision_sync_mechanism():
+    from backend.events import event_broker
+
+    client = TestClient(app)
+    q = event_broker.subscribe()
+    try:
+        r1 = client.get("/api/runtimes/provision-status").json()["data"]
+        assert "state_revision" in r1
+        rev1 = r1["state_revision"]
+
+        with patch("backend.server.colab_bridge.stop_runtime", return_value={"stopped": True}):
+            client.post("/api/runtimes/stop", json={"session_name": "CPU-TEST"}, headers={"X-Colab-Source": "cli"})
+        r2 = client.get("/api/runtimes/provision-status").json()["data"]
+        assert r2["state_revision"] > rev1
+
+        ev = q.get(timeout=1.0)
+        assert ev["type"] == "state_changed"
+        assert ev["source"] == "cli"
+        assert ev["data"]["action"] == "runtime_stop"
+    finally:
+        event_broker.unsubscribe(q)
+
+    js = (PROJECT_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
+    assert "connectServerEvents" in js
+    assert 'EventSource("/api/events")' in js
+    assert "X-Colab-Source" in js
+    assert "checkExternalServerSync" in js
+    assert "lastStateRevision" in js
+
+
+def test_cancel_provision_kills_running_subprocess_immediately():
+    import os
+    import sys
+
+    started = time.monotonic()
+    mgr = provisioner.ProvisionTaskManager()
+
+    # 模拟一个会睡眠 30 秒的子进程，验证调用 cancel() 后会在 1~2 秒内立即被强杀取消
+    def blocking_create(session_name, gpu="G4", high_mem=False, tpu=None):
+        colab_bridge._run_cancellable_subprocess(
+            [sys.executable, "-c", "import time; time.sleep(30)"],
+            env=dict(os.environ),
+            timeout=60,
+        )
+        return {"created": True}
+
+    with (
+        patch("backend.provisioner.colab_bridge.create_runtime", side_effect=blocking_create),
+        patch("backend.provisioner.colab_bridge.list_runtimes", return_value=[]),
+    ):
+        mgr.start(session_name="G4-CANCEL", gpu="G4", max_retries=3)
+        time.sleep(0.35)
+        mgr.cancel()
+        for _ in range(60):
+            st = mgr.snapshot()
+            if not st["running"] and st["status"] != "idle":
+                break
+            time.sleep(0.05)
+
+    elapsed = time.monotonic() - started
+    final = mgr.snapshot()
+    assert final["status"] == "cancelled"
+    assert final["running"] is False
+    assert elapsed < 5.0
+
+
+def test_parallel_provision_tasks_and_independent_cancel():
+    import os
+    import sys
+
+    mgr = provisioner.ProvisionTaskManager()
+
+    def fake_create(session_name, gpu="L4", high_mem=False, tpu=None):
+        if session_name == "G4-SLOW":
+            colab_bridge._run_cancellable_subprocess(
+                [sys.executable, "-c", "import time; time.sleep(20)"],
+                env=dict(os.environ),
+                timeout=30,
+            )
+        else:
+            time.sleep(0.45)
+        return {"created": True, "session_name": session_name, "output": "ok"}
+
+    def fake_list():
+        return [
+            {
+                "session_name": "CPU-FAST",
+                "endpoint": "m-s-fast",
+                "hardware": "CPU",
+                "shape": "Standard",
+                "variant": "DEFAULT",
+                "status": "ONLINE",
+            }
+        ]
+
+    with (
+        patch("backend.provisioner.colab_bridge.create_runtime", side_effect=fake_create),
+        patch("backend.provisioner.colab_bridge.list_runtimes", side_effect=fake_list),
+    ):
+        t_slow = mgr.start(session_name="G4-SLOW", gpu="G4", max_retries=2, notify_on_success=False)
+        t_fast = mgr.start(session_name="CPU-FAST", gpu="CPU", max_retries=1, notify_on_success=False)
+        assert t_slow["task_id"] != t_fast["task_id"]
+        assert len(mgr.list_snapshots()) == 2
+
+        # 同名会话仍在申请时禁止重复提交
+        try:
+            mgr.start(session_name="CPU-FAST", gpu="CPU", max_retries=1, notify_on_success=False)
+            raise AssertionError("Expected duplicate session_name to raise RuntimeError")
+        except RuntimeError:
+            pass
+
+        # 只取消 G4-SLOW，CPU-FAST 应完全不受影响并正常完成
+        time.sleep(0.15)
+        mgr.cancel(t_slow["task_id"])
+
+        for _ in range(80):
+            s_slow = mgr.snapshot(t_slow["task_id"])
+            s_fast = mgr.snapshot(t_fast["task_id"])
+            if not s_slow["running"] and not s_fast["running"]:
+                break
+            time.sleep(0.05)
+
+    assert mgr.snapshot(t_slow["task_id"])["status"] == "cancelled"
+    assert mgr.snapshot(t_fast["task_id"])["status"] == "success"
+
+    # dismiss 关闭单张卡片
+    res_dismiss = mgr.dismiss(t_slow["task_id"])
+    assert res_dismiss["dismissed"] is True
+    remaining_ids = {t["task_id"] for t in mgr.list_snapshots()}
+    assert t_slow["task_id"] not in remaining_ids
+    assert t_fast["task_id"] in remaining_ids
+
+
+def test_log_windows_resizable_and_text_selectable():
+    run_py = (PROJECT_ROOT / "run.py").read_text(encoding="utf-8")
+    css = (PROJECT_ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
+    js = (PROJECT_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
+
+    assert "text_select=True" in run_py
+    assert "resize: vertical;" in css
+    assert "user-select: text;" in css
+    assert "max-height: 420px;" not in css
+    assert "max-height: 160px;" not in js
+    assert "provisionLogHeights" in js
+
+
+def test_ssh_proxy_bridge_suppress_origin_and_tunnel_command(monkeypatch, tmp_path):
+    import sys
+    from types import ModuleType, SimpleNamespace
+    from backend import ssh_proxy_bridge, tunnel_manager
+
+    # 1. 验证 build_ssh_proxy_command 优先走 ssh_proxy_bridge.py，不可用时回退 colab.exe
+    fake_uv_py = tmp_path / "uv_python.exe"
+    fake_uv_py.write_text("", encoding="utf-8")
+    with patch("backend.tunnel_manager.resolve_colab_uv_python", return_value=str(fake_uv_py)):
+        cmd = tunnel_manager.build_ssh_proxy_command("L4-V3LK", colab_exe="C:/bin/colab.exe")
+    assert "ssh_proxy_bridge.py" in cmd
+    assert "--proxy-mode -s L4-V3LK" in cmd
+
+    with patch("backend.tunnel_manager.resolve_colab_uv_python", return_value=None):
+        fb_cmd = tunnel_manager.build_ssh_proxy_command("L4-V3LK", colab_exe="C:/bin/colab.exe")
+    assert "colab.exe" in fb_cmd
+    assert "ssh_proxy_bridge.py" not in fb_cmd
+
+    # 2. 验证 install_ssh_compat_patches 仅对 /colab/ssh 注入 suppress_origin=True 并重写 _proxy_command
+    calls = []
+
+    class FakeWS:
+        def connect(self, url, *args, **kwargs):
+            calls.append((url, dict(kwargs)))
+
+    fake_ws_mod = ModuleType("websocket")
+    fake_ws_mod.WebSocket = FakeWS
+
+    fake_ssh_mod = ModuleType("colab_cli.commands.ssh")
+    fake_ssh_mod._proxy_command = lambda session, identity=None, mode="proxy": "orig"
+    fake_auth_mod = ModuleType("colab_cli.auth")
+    fake_auth_mod.AuthProvider = SimpleNamespace(OAUTH2="oauth2")
+    fake_common_mod = ModuleType("colab_cli.common")
+    fake_common_mod.state = SimpleNamespace(auth_provider="oauth2", config_path=None)
+
+    monkeypatch.setitem(sys.modules, "websocket", fake_ws_mod)
+    monkeypatch.setitem(sys.modules, "colab_cli", ModuleType("colab_cli"))
+    monkeypatch.setitem(sys.modules, "colab_cli.commands", ModuleType("colab_cli.commands"))
+    monkeypatch.setitem(sys.modules, "colab_cli.commands.ssh", fake_ssh_mod)
+    monkeypatch.setitem(sys.modules, "colab_cli.auth", fake_auth_mod)
+    monkeypatch.setitem(sys.modules, "colab_cli.common", fake_common_mod)
+
+    ssh_proxy_bridge.install_ssh_compat_patches()
+    ws = FakeWS()
+    ws.connect("wss://8080-gpu-l4-s-test.prod.r.colab.dev/colab/ssh?token=x", header=[])
+    ws.connect("wss://8080-gpu-l4-s-test.prod.r.colab.dev/api/kernels/1/channels")
+    ws.connect("wss://8080-gpu-l4-s-test.prod.r.colab.dev/colab/ssh?token=x", suppress_origin=False)
+
+    assert calls[0][1].get("suppress_origin") is True
+    assert "suppress_origin" not in calls[1][1]
+    assert calls[2][1].get("suppress_origin") is False
+
+    proxy_cmd = fake_ssh_mod._proxy_command(SimpleNamespace(name="L4-V3LK"))
+    assert "ssh_proxy_bridge.py" in proxy_cmd
+    assert "--proxy-mode -s L4-V3LK" in proxy_cmd
+
+    # 3. 验证 open_ssh_terminal 也通过 ssh_proxy_bridge.py 启动
+    captured_popen = {}
+
+    def fake_popen(popen_cmd, **kwargs):
+        captured_popen["cmd"] = popen_cmd
+        return SimpleNamespace(pid=1234)
+
+    with (
+        patch("backend.colab_bridge.sync_session_files"),
+        patch("backend.colab_bridge._require_colab_exe", return_value="C:/bin/colab.exe"),
+        patch("backend.colab_bridge.resolve_colab_uv_python", return_value=str(fake_uv_py)),
+        patch("backend.colab_bridge.shutil.which", return_value=None),
+        patch("backend.colab_bridge.subprocess.Popen", side_effect=fake_popen),
+    ):
+        res = colab_bridge.open_ssh_terminal("L4-V3LK")
+    assert res["launched"] is True
+    import base64
+    encoded = captured_popen["cmd"][-1]
+    decoded_ps = base64.b64decode(encoded).decode("utf-16-le")
+    assert "ssh_proxy_bridge.py" in decoded_ps
+
+
+def test_sync_preserves_kernel_id_and_fast_persistent_pool(monkeypatch, tmp_path):
+    import json
+    import sys
+    from types import ModuleType, SimpleNamespace
+    from backend import safe_exec
+
+    cfg_dir = tmp_path / "colab-cli"
+    (cfg_dir / "accounts" / "alice").mkdir(parents=True)
+    (cfg_dir / "accounts.json").write_text(json.dumps({"active": "alice"}), encoding="utf-8")
+
+    # 1. 验证 _active_account_name 直接读 accounts.json，不触发 colab account list
+    monkeypatch.setattr(colab_bridge, "COLAB_CONFIG_ROOT", cfg_dir)
+    monkeypatch.setattr(safe_exec, "COLAB_CONFIG_ROOT", cfg_dir)
+    with patch("backend.colab_bridge.list_accounts", side_effect=AssertionError("should not spawn CLI")):
+        assert colab_bridge._active_account_name() == "alice"
+
+    # 2. 验证 sync_session_files 不会用缺失 kernel_id 的旧记录覆盖已有 kernel_id
+    rec_root = {
+        "L4-V3LK": {
+            "name": "L4-V3LK",
+            "token": "tok-1",
+            "url": "https://8080-ep.prod.r.colab.dev",
+            "endpoint": "ep-1",
+            "token_expires_at": "2099-01-01T00:00:00Z",
+            "kernel_id": None,
+        }
+    }
+    rec_acct = {
+        "L4-V3LK": {
+            "name": "L4-V3LK",
+            "token": "tok-1",
+            "url": "https://8080-ep.prod.r.colab.dev",
+            "endpoint": "ep-1",
+            "token_expires_at": "2099-01-01T00:00:00Z",
+            "kernel_id": "kid-123",
+            "session_id": "sid-456",
+        }
+    }
+    (cfg_dir / "sessions.json").write_text(json.dumps(rec_root), encoding="utf-8")
+    (cfg_dir / "accounts" / "alice" / "sessions.json").write_text(json.dumps(rec_acct), encoding="utf-8")
+    colab_bridge.sync_session_files("L4-V3LK")
+    synced_root = json.loads((cfg_dir / "sessions.json").read_text(encoding="utf-8"))
+    synced_acct = json.loads((cfg_dir / "accounts" / "alice" / "sessions.json").read_text(encoding="utf-8"))
+    assert synced_root["L4-V3LK"]["kernel_id"] == "kid-123"
+    assert synced_acct["L4-V3LK"]["kernel_id"] == "kid-123"
+
+    # 3. 验证 _format_remote_error 剥离 Rich 框线与 Traceback
+    rich_tb = (
+        "╭─────────────────────────────── Traceback (most recent call last) ───────────────────────────────╮\n"
+        "│ C:\\foo\\bar.py:12 │\n"
+        "╰─────────────────────────────────────────────────────────────────────────────────────────────────╯\n"
+        "HTTPError: 500 Server Error: Internal Server Error for url: https://example/api/kernels"
+    )
+    cleaned_err = safe_exec._format_remote_error(rich_tb)
+    assert "╭" not in cleaned_err and "│" not in cleaned_err
+    assert "HTTPError: 500 Server Error" in cleaned_err
+
+    # 4. 验证 _PersistentKernelPool 复用单一 WS 与非零 bash 退出码
+    connect_count = 0
+
+    class FakeWS:
+        def __init__(self):
+            self.sent = []
+            self.queue = []
+            self.closed = False
+
+        def send(self, text):
+            req = json.loads(text)
+            self.sent.append(req)
+            msg_id = req["header"]["msg_id"]
+            code = req["content"]["code"]
+            if "exit 7" in code:
+                self.queue.append(json.dumps({"parent_header": {"msg_id": msg_id}, "msg_type": "stream", "content": {"name": "stdout", "text": "out1\n\n__COLAB_RC__:7\n"}}))
+                self.queue.append(json.dumps({"parent_header": {"msg_id": msg_id}, "msg_type": "stream", "content": {"name": "stderr", "text": "err1\n"}}))
+            else:
+                self.queue.append(json.dumps({"parent_header": {"msg_id": msg_id}, "msg_type": "stream", "content": {"name": "stdout", "text": "ok\n\n__COLAB_RC__:0\n"}}))
+            self.queue.append(json.dumps({"parent_header": {"msg_id": msg_id}, "msg_type": "status", "content": {"execution_state": "idle"}}))
+            self.queue.append(json.dumps({"parent_header": {"msg_id": msg_id}, "msg_type": "execute_reply", "content": {"status": "ok"}}))
+
+        def recv(self, timeout=10):
+            return self.queue.pop(0)
+
+        def close(self):
+            self.closed = True
+
+    def fake_connect(*args, **kwargs):
+        nonlocal connect_count
+        connect_count += 1
+        return FakeWS()
+
+    class FakeHttpResp:
+        def __init__(self, status_code, payload):
+            self.status_code = status_code
+            self._payload = payload
+
+        def json(self):
+            return self._payload
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    class FakeHttpClient:
+        is_closed = False
+
+        def get(self, url, headers=None):
+            if url.endswith("/api/kernels"):
+                return FakeHttpResp(200, [{"id": "kid-123", "execution_state": "idle", "last_activity": "2099-01-01T00:00:00Z"}])
+            if url.endswith("/api/sessions"):
+                return FakeHttpResp(200, [])
+            return FakeHttpResp(404, {})
+
+        def post(self, *args, **kwargs):
+            raise AssertionError("should reuse existing idle kernel, not start a new one")
+
+        def close(self):
+            self.is_closed = True
+
+    fake_ws_sync = ModuleType("websockets.sync.client")
+    fake_ws_sync.connect = fake_connect
+    monkeypatch.setitem(sys.modules, "websockets.sync.client", fake_ws_sync)
+
+    pool = safe_exec._PersistentKernelPool()
+    monkeypatch.setattr(safe_exec, "kernel_pool", pool)
+    monkeypatch.setattr(pool, "_get_http_client", lambda proxy_url: FakeHttpClient())
+
+    r1 = safe_exec.exec_safe("L4-V3LK", "echo ok", language="bash", timeout=10, retries=1)
+    r2 = safe_exec.exec_safe("L4-V3LK", "echo out1; exit 7", language="bash", timeout=10, retries=1)
+    assert connect_count == 1
+    assert r1["ok"] is True and r1["returncode"] == 0 and r1["stdout"] == "ok\n"
+    assert r2["ok"] is False and r2["returncode"] == 7 and r2["stdout"] == "out1\n" and r2["stderr"] == "err1"
+    pool.close_all()
+
+    # 5. 验证前端监控卡片未连接与长报错样式修复
+    js = (PROJECT_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
+    css = (PROJECT_ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
+    assert "compactMetricError" in js
+    assert "formatGpuSummary(data?.gpu, Boolean(data))" in js
+    assert 'subText: "等待连接采样"' in js
+    assert "text-overflow: ellipsis;" in css
+
+
+def test_custom_forward_presets_crud_and_ui(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr(settings, "CONFIG_PATH", tmp_path / "config.json")
+    client = TestClient(app)
+
+    # 1. 默认配置包含 5 条常用端口配置
+    r_list = client.get("/api/forward-presets")
+    assert r_list.status_code == 200
+    items = r_list.json()["data"]
+    assert len(items) == 5
+    assert any(p["remote_port"] == 8188 and p["local_port"] == 18188 for p in items)
+
+    # 2. 添加自定义端口转发配置（备注、远端端口、本地端口）
+    r_add = client.post(
+        "/api/forward-presets",
+        json={"note": "Qwen4 llama-server", "remote_port": 18080, "local_port": 18180},
+        headers={"X-Colab-Source": "ui"},
+    )
+    assert r_add.status_code == 200
+    saved = r_add.json()["data"]
+    custom = [p for p in saved if p["remote_port"] == 18080 and p["local_port"] == 18180]
+    assert len(custom) == 1
+    assert custom[0]["note"] == "Qwen4 llama-server"
+    custom_id = custom[0]["id"]
+
+    # 3. 端口超出范围应拒绝 (422)
+    r_bad = client.post(
+        "/api/forward-presets",
+        json={"note": "bad", "remote_port": 70000, "local_port": 18180},
+    )
+    assert r_bad.status_code == 422
+
+    # 4. 删除自定义配置后持久化生效
+    r_del = client.delete(f"/api/forward-presets/{custom_id}", headers={"X-Colab-Source": "ui"})
+    assert r_del.status_code == 200
+    remaining = r_del.json()["data"]
+    assert all(p["id"] != custom_id for p in remaining)
+
+    # 5. 检查前端 DOM、样式与交互逻辑完整存在
+    html = (PROJECT_ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    js = (PROJECT_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
+    css = (PROJECT_ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
+    for dom_id in (
+        "btn-toggle-add-fw-preset",
+        "fw-quick-ports",
+        "fw-add-preset-box",
+        "fw-preset-note",
+        "fw-preset-remote",
+        "fw-preset-local",
+        "btn-save-fw-preset",
+    ):
+        assert dom_id in html
+        assert dom_id in js
+    assert "/api/forward-presets" in js
+    assert ".quick-port-chip" in css
+
+
+def test_runtime_stop_and_overview_auto_close_forwards(monkeypatch):
+    import time
+    from types import SimpleNamespace
+    from backend import server, tunnel_manager
+
+    tm = tunnel_manager.TunnelManager()
+
+    class FakeProc:
+        def __init__(self, pid):
+            self.pid = pid
+            self.terminated = False
+            self.stderr = None
+            self.returncode = None
+
+        def poll(self):
+            return 0 if self.terminated else None
+
+        def terminate(self):
+            self.terminated = True
+            self.returncode = 0
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            self.terminated = True
+            self.returncode = -9
+
+    p_l4_a = FakeProc(1001)
+    p_l4_b = FakeProc(1002)
+    p_g4 = FakeProc(1003)
+
+    tm._forwards[18180] = tunnel_manager.ForwardRecord("L4-V3LK", 18080, 18180, p_l4_a, time.time())
+    tm._forwards[18888] = tunnel_manager.ForwardRecord("L4-V3LK", 8888, 18888, p_l4_b, time.time())
+    tm._forwards[18188] = tunnel_manager.ForwardRecord("G4-KEEP", 8188, 18188, p_g4, time.time())
+
+    monkeypatch.setattr(server, "tunnel_manager", tm)
+    client = TestClient(app)
+
+    # 1. 销毁 L4-V3LK 时自动关闭其全部端口转发，且保留 G4-KEEP 的转发
+    with patch("backend.server.colab_bridge.stop_runtime", return_value={"stopped": True, "session_name": "L4-V3LK"}):
+        resp = client.post("/api/runtimes/stop", json={"session_name": "L4-V3LK"}, headers={"X-Colab-Source": "ui"})
+    assert resp.status_code == 200
+    assert sorted(resp.json()["data"]["closed_forwards"]) == [18180, 18888]
+    assert p_l4_a.terminated is True and p_l4_b.terminated is True
+    assert p_g4.terminated is False
+    assert [f["session_name"] for f in tm.list_forwards()] == ["G4-KEEP"]
+
+    # 2. 若外部/网页端卸载了 G4-KEEP，概览刷新发现实例已消失后自动清理残留转发
+    with (
+        patch("backend.server.env_setup.inspect_environment", return_value={"colab_installed": True}),
+        patch("backend.server.colab_bridge.fetch_web_runtime_options", return_value={}),
+        patch("backend.server.colab_bridge.list_accounts", return_value=[]),
+        patch("backend.server.colab_bridge.get_usage", return_value=None),
+        patch("backend.server.colab_bridge.list_runtimes", return_value=[]),
+    ):
+        ov = client.get("/api/overview")
+    assert ov.status_code == 200
+    assert p_g4.terminated is True
+    assert ov.json()["data"]["forwards"] == []
+
+
+def test_ssh_mux_gateway_shares_single_proxy_across_forwards_and_terminal(monkeypatch):
+    import base64
+    from backend import tunnel_manager
+
+    tm = tunnel_manager.TunnelManager()
+    spawned = []
+    open_ports = set()
+
+    class FakeSSHProc:
+        def __init__(self, cmd, bound_port):
+            self.cmd = cmd
+            self.bound_port = bound_port
+            self.pid = 2000 + len(spawned)
+            self.terminated = False
+            self.stderr = None
+            self.returncode = None
+
+        def poll(self):
+            return 0 if self.terminated else None
+
+        def terminate(self):
+            self.terminated = True
+            self.returncode = 0
+            open_ports.discard(self.bound_port)
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            self.terminate()
+            self.returncode = -9
+
+    def fake_popen(cmd, **kwargs):
+        cmd_str = " ".join(str(x) for x in cmd)
+        bound = None
+        for idx, arg in enumerate(cmd):
+            if arg == "-L" and idx + 1 < len(cmd):
+                parts = str(cmd[idx + 1]).split(":")
+                if len(parts) >= 2 and parts[1].isdigit():
+                    bound = int(parts[1])
+        if bound:
+            open_ports.add(bound)
+        p = FakeSSHProc(cmd, bound)
+        spawned.append((cmd_str, p))
+        return p
+
+    with (
+        patch("backend.tunnel_manager.shutil.which", return_value="C:/Windows/System32/OpenSSH/ssh.EXE"),
+        patch("backend.tunnel_manager.resolve_colab_exe", return_value="C:/bin/colab.exe"),
+        patch("backend.tunnel_manager.sync_session_files"),
+        patch("backend.tunnel_manager.build_ssh_proxy_command", return_value='"colab" ssh --proxy-mode -s CPU-MUX'),
+        patch("backend.tunnel_manager._alloc_free_port", return_value=23456),
+        patch("backend.tunnel_manager._port_open", side_effect=lambda p: p in open_ports),
+        patch("backend.tunnel_manager.subprocess.Popen", side_effect=fake_popen),
+    ):
+        f1 = tm.start_forward("CPU-MUX", remote_port=8188, local_port=18188)
+        f2 = tm.start_forward("CPU-MUX", remote_port=8888, local_port=18888)
+        assert f1["local_port"] == 18188 and f2["local_port"] == 18888
+
+        # 应仅启动 1 条经 ProxyCommand 的共享网关 + 2 条轻量本地回环转发
+        proxy_procs = [s for s in spawned if "ProxyCommand=" in s[0]]
+        mux_child_procs = [s for s in spawned if "-p 23456" in s[0] and "root@127.0.0.1" in s[0]]
+        assert len(proxy_procs) == 1
+        assert len(mux_child_procs) == 2
+
+        # 再通过 open_ssh_terminal 打开 SSH 终端，应直接复用 mux_port 23456，不再新建 ProxyCommand
+        captured_term = {}
+
+        def fake_term_popen(cmd, **kwargs):
+            captured_term["cmd"] = cmd
+            return FakeSSHProc(cmd, None)
+
+        with (
+            patch("backend.colab_bridge.sync_session_files"),
+            patch("backend.colab_bridge._require_colab_exe", return_value="C:/bin/colab.exe"),
+            patch("backend.colab_bridge.shutil.which", side_effect=lambda n: None if n == "wt" else "C:/Windows/System32/OpenSSH/ssh.EXE"),
+            patch("backend.tunnel_manager.tunnel_manager", tm),
+            patch("backend.colab_bridge.subprocess.Popen", side_effect=fake_term_popen),
+        ):
+            term_res = colab_bridge.open_ssh_terminal("CPU-MUX")
+
+        assert term_res["launched"] is True
+        assert len([s for s in spawned if "ProxyCommand=" in s[0]]) == 1
+        decoded = base64.b64decode(captured_term["cmd"][-1]).decode("utf-16-le")
+        assert "-p 23456" in decoded
+        assert "root@127.0.0.1" in decoded
+
+        # 关闭单条转发 18188 时，18888 与共享网关均保持存活
+        tm.stop_forward(18188)
+        assert tm.get_mux_port("CPU-MUX") == 23456
+        assert [x["local_port"] for x in tm.list_forwards()] == [18888]
+
+        # 卸载会话全部转发时，剩余转发与共享网关一并终止
+        closed = tm.stop_session_forwards("CPU-MUX")
+        assert closed == [18888]
+        assert tm.get_mux_port("CPU-MUX") is None
+        assert proxy_procs[0][1].terminated is True

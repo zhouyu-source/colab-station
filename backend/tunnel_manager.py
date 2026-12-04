@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import socket
 import subprocess
@@ -10,10 +11,16 @@ import threading
 import time
 import webbrowser
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from .colab_bridge import sync_session_files
-from .settings import build_subprocess_env, resolve_colab_exe
+from .settings import (
+    build_subprocess_env,
+    resolve_colab_exe,
+    resolve_colab_uv_python,
+    resolve_ssh_proxy_bridge,
+)
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -24,6 +31,47 @@ def _port_open(port: int) -> bool:
             return True
     except OSError:
         return False
+
+
+def _alloc_free_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+        s.bind(("127.0.0.1", 0))
+        return int(s.getsockname()[1])
+
+
+def _terminate_proc_tree(proc: Any) -> None:
+    if proc is None:
+        return
+    try:
+        proc.terminate()
+        proc.wait(timeout=1.5)
+    except Exception:
+        pass
+    pid = getattr(proc, "pid", None)
+    if proc.poll() is None and os.name == "nt" and isinstance(pid, int) and pid > 0:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True,
+                timeout=5,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except Exception:
+            pass
+    if proc.poll() is None:
+        try:
+            proc.kill()
+            proc.wait(timeout=1.5)
+        except Exception:
+            pass
+
+
+@dataclass
+class _MuxRecord:
+    session_name: str
+    mux_port: int
+    proc: subprocess.Popen
+    started_at: float
 
 
 @dataclass
@@ -50,10 +98,121 @@ class ForwardRecord:
         }
 
 
+def build_ssh_proxy_command(session_name: str, colab_exe: str | None = None) -> str:
+    """构造 OpenSSH ProxyCommand，优先经由 ssh_proxy_bridge 消除 403 Origin 握手问题。"""
+    uv_py = resolve_colab_uv_python()
+    bridge = resolve_ssh_proxy_bridge()
+    if uv_py and bridge is not None:
+        return subprocess.list2cmdline(
+            [uv_py, str(bridge), "ssh", "--proxy-mode", "-s", session_name]
+        )
+    exe = colab_exe or resolve_colab_exe()
+    if not exe:
+        raise RuntimeError("未找到 colab.exe，请先安装 google-colab-cli。")
+    return subprocess.list2cmdline([exe, "ssh", "--proxy-mode", "-s", session_name])
+
+
 class TunnelManager:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._forwards: dict[int, ForwardRecord] = {}
+        self._muxes: dict[str, _MuxRecord] = {}
+        self._mux_locks: dict[str, threading.Lock] = {}
+
+    def _mux_lock(self, session_name: str) -> threading.Lock:
+        with self._lock:
+            lk = self._mux_locks.get(session_name)
+            if lk is None:
+                lk = threading.Lock()
+                self._mux_locks[session_name] = lk
+            return lk
+
+    def get_mux_port(self, session_name: str) -> int | None:
+        with self._lock:
+            rec = self._muxes.get(session_name)
+        if rec and rec.proc.poll() is None and _port_open(rec.mux_port):
+            return rec.mux_port
+        return None
+
+    def stop_mux(self, session_name: str) -> bool:
+        with self._lock:
+            rec = self._muxes.pop(session_name, None)
+        if not rec:
+            return False
+        _terminate_proc_tree(rec.proc)
+        return True
+
+    def ensure_mux(self, session_name: str) -> int:
+        """为指定会话建立或复用唯一一条经 /colab/ssh 的本地回环 SSH 多路复用网关端口。"""
+        ssh_exe = shutil.which("ssh")
+        if not ssh_exe:
+            raise RuntimeError("未找到系统 OpenSSH (ssh.exe)，请先启用 Windows OpenSSH 客户端。")
+        colab_exe = resolve_colab_exe()
+        if not colab_exe:
+            raise RuntimeError("未找到 colab.exe，请先安装 google-colab-cli。")
+
+        with self._mux_lock(session_name):
+            existing = self.get_mux_port(session_name)
+            if existing is not None:
+                return existing
+
+            self.stop_mux(session_name)
+            sync_session_files(session_name)
+            mux_port = _alloc_free_port()
+            proxy_cmd = build_ssh_proxy_command(session_name, colab_exe=colab_exe)
+            cmd = [
+                ssh_exe,
+                "-N",
+                "-o", "StrictHostKeyChecking=no",
+                "-o", "UserKnownHostsFile=NUL",
+                "-o", "ServerAliveInterval=30",
+                "-o", "ServerAliveCountMax=3",
+                "-o", "ExitOnForwardFailure=yes",
+                "-o", f"ProxyCommand={proxy_cmd}",
+                "-L", f"127.0.0.1:{mux_port}:127.0.0.1:2222",
+                "root@colab",
+            ]
+            env = build_subprocess_env()
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                creationflags=CREATE_NO_WINDOW,
+            )
+            deadline = time.time() + 12.0
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    err = (proc.stderr.read() if proc.stderr else "").strip()
+                    if "429" in err or "Already-active SSH session" in err:
+                        raise RuntimeError(
+                            f"建立共享 SSH 网关失败（已有外部 colab ssh 占用会话）: {err}。"
+                            "请先关闭外部终端或旧工具进程残留的 SSH 会话后重试。"
+                        )
+                    raise RuntimeError(f"SSH 共享网关启动失败: {err or f'exit={proc.returncode}'}")
+                if _port_open(mux_port):
+                    break
+                time.sleep(0.25)
+
+            if proc.poll() is not None:
+                err = (proc.stderr.read() if proc.stderr else "").strip()
+                raise RuntimeError(f"SSH 共享网关启动失败: {err or f'exit={proc.returncode}'}")
+            if not _port_open(mux_port):
+                _terminate_proc_tree(proc)
+                raise RuntimeError("SSH 共享网关连接超时，请稍后重试。")
+
+            with self._lock:
+                self._muxes[session_name] = _MuxRecord(
+                    session_name=session_name,
+                    mux_port=mux_port,
+                    proc=proc,
+                    started_at=time.time(),
+                )
+            return mux_port
 
     def start_forward(
         self,
@@ -64,26 +223,25 @@ class TunnelManager:
         ssh_exe = shutil.which("ssh")
         if not ssh_exe:
             raise RuntimeError("未找到系统 OpenSSH (ssh.exe)，请先启用 Windows OpenSSH 客户端。")
-        colab_exe = resolve_colab_exe()
-        if not colab_exe:
-            raise RuntimeError("未找到 colab.exe，请先安装 google-colab-cli。")
 
         if _port_open(local_port):
             raise RuntimeError(f"本机端口 {local_port} 已被其他程序占用，请换一个本机端口（如 18188 / 18189）。")
 
-        sync_session_files(session_name)
-        proxy_cmd = f'"{colab_exe}" ssh --proxy-mode -s {session_name}'
+        had_mux = self.get_mux_port(session_name) is not None
+        mux_port = self.ensure_mux(session_name)
+
         cmd = [
             ssh_exe,
             "-N",
+            "-p", str(mux_port),
             "-o", "StrictHostKeyChecking=no",
             "-o", "UserKnownHostsFile=NUL",
             "-o", "ServerAliveInterval=30",
             "-o", "ServerAliveCountMax=3",
             "-o", "ExitOnForwardFailure=yes",
-            "-o", f"ProxyCommand={proxy_cmd}",
+            "-o", "LogLevel=ERROR",
             "-L", f"127.0.0.1:{local_port}:127.0.0.1:{remote_port}",
-            "root@colab",
+            "root@127.0.0.1",
         ]
         env = build_subprocess_env()
         proc = subprocess.Popen(
@@ -98,15 +256,23 @@ class TunnelManager:
             creationflags=CREATE_NO_WINDOW,
         )
 
-        # 短暂等待确认未立即失败（如 SSH 429 互斥或密钥问题）
-        deadline = time.time() + 6.0
+        # 通过已建立的本地 mux 隧道发起端口转发通常 <1s 就绪
+        deadline = time.time() + 10.0
         while time.time() < deadline:
             if proc.poll() is not None:
                 err = (proc.stderr.read() if proc.stderr else "").strip()
+                if not had_mux and not self._has_session_forwards(session_name):
+                    self.stop_mux(session_name)
                 raise RuntimeError(f"SSH 端口转发启动失败: {err or f'exit={proc.returncode}'}")
             if _port_open(local_port):
                 break
-            time.sleep(0.3)
+            time.sleep(0.2)
+
+        if proc.poll() is not None:
+            err = (proc.stderr.read() if proc.stderr else "").strip()
+            if not had_mux and not self._has_session_forwards(session_name):
+                self.stop_mux(session_name)
+            raise RuntimeError(f"SSH 端口转发启动失败: {err or f'exit={proc.returncode}'}")
 
         rec = ForwardRecord(
             session_name=session_name,
@@ -119,26 +285,55 @@ class TunnelManager:
             self._forwards[local_port] = rec
         return rec.to_dict()
 
+    def _has_session_forwards(self, session_name: str) -> bool:
+        with self._lock:
+            return any(rec.session_name == session_name for rec in self._forwards.values())
+
     def stop_forward(self, local_port: int) -> dict[str, Any]:
         with self._lock:
             rec = self._forwards.pop(local_port, None)
         if not rec:
             return {"stopped": False, "local_port": local_port}
-        try:
-            rec.proc.terminate()
-            rec.proc.wait(timeout=4)
-        except Exception:
-            try:
-                rec.proc.kill()
-            except Exception:
-                pass
+        _terminate_proc_tree(rec.proc)
         return {"stopped": True, "local_port": local_port}
+
+    def stop_session_forwards(self, session_name: str) -> list[int]:
+        """关闭绑定到指定运行时的全部本地端口转发及共享 SSH 网关，返回已关闭的本机端口列表。"""
+        target = str(session_name or "").strip()
+        if not target:
+            return []
+        with self._lock:
+            ports = [p for p, rec in self._forwards.items() if rec.session_name == target]
+        closed: list[int] = []
+        for p in ports:
+            res = self.stop_forward(p)
+            if res.get("stopped"):
+                closed.append(p)
+        self.stop_mux(target)
+        return closed
+
+    def prune_stale_forwards(self, active_sessions: set[str]) -> list[int]:
+        """当外部或网页端已卸载实例时，自动关闭不再存在的运行时关联的本地端口转发及共享网关。"""
+        with self._lock:
+            ports = [p for p, rec in self._forwards.items() if rec.session_name not in active_sessions]
+            stale_muxes = [sn for sn in self._muxes.keys() if sn not in active_sessions]
+        closed: list[int] = []
+        for p in ports:
+            res = self.stop_forward(p)
+            if res.get("stopped"):
+                closed.append(p)
+        for sn in stale_muxes:
+            self.stop_mux(sn)
+        return closed
 
     def stop_all(self) -> None:
         with self._lock:
             ports = list(self._forwards.keys())
+            mux_sessions = list(self._muxes.keys())
         for p in ports:
             self.stop_forward(p)
+        for sn in mux_sessions:
+            self.stop_mux(sn)
 
     def list_forwards(self) -> list[dict[str, Any]]:
         with self._lock:

@@ -16,7 +16,7 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="/static/styles.css?v=15" />
+  <link rel="stylesheet" href="/static/styles.css?v=20" />
 </head>
 <body>
   <!-- ==================== SVG 图标库（Lucide 风格） ==================== -->
@@ -195,18 +195,8 @@
             </div>
           </div>
 
-          <!-- 运行时申请实时进度横幅 -->
-          <div id="provision-box" class="panel-card provision-card hidden">
-            <div class="runtime-card-top">
-              <div class="runtime-title">
-                <span id="provision-badge" class="badge badge-warn">申请中</span>
-                <span id="provision-title">正在申请运行时...</span>
-              </div>
-              <div class="btn-group" id="provision-actions"></div>
-            </div>
-            <div id="provision-progress" class="progress is-running"><div id="provision-progress-bar" class="progress-bar"></div></div>
-            <pre id="provision-logs" class="terminal-output standalone" style="margin-top: 12px; max-height: 160px; min-height: 0;"></pre>
-          </div>
+          <!-- 运行时申请实时进度列表（支持多任务并行） -->
+          <div id="provision-list" class="provision-list hidden"></div>
 
           <!-- 运行时卡片列表 -->
           <div class="section-title">
@@ -535,13 +525,30 @@
         <label for="fw-session-name">目标会话</label>
         <input id="fw-session-name" type="text" readonly />
       </div>
-      <span class="field-label">常用端口</span>
-      <div class="quick-ports" style="margin-top: 6px;">
-        <button type="button" class="btn btn-xs btn-secondary" data-port="8188">8188</button>
-        <button type="button" class="btn btn-xs btn-secondary" data-port="7860">7860 · Gradio</button>
-        <button type="button" class="btn btn-xs btn-secondary" data-port="8888">8888 · Jupyter</button>
-        <button type="button" class="btn btn-xs btn-secondary" data-port="8000">8000</button>
-        <button type="button" class="btn btn-xs btn-secondary" data-port="6006">6006 · TensorBoard</button>
+      <div class="fw-presets-head">
+        <span class="field-label">常用端口</span>
+        <button type="button" id="btn-toggle-add-fw-preset" class="btn btn-xs btn-secondary">+ 添加转发配置</button>
+      </div>
+      <div id="fw-quick-ports" class="quick-ports" style="margin-top: 6px;"></div>
+      <div id="fw-add-preset-box" class="fw-add-preset-box hidden">
+        <div class="fw-add-grid">
+          <div class="form-group">
+            <label for="fw-preset-note">备注</label>
+            <input id="fw-preset-note" type="text" maxlength="40" placeholder="例如：llama-server / vLLM" />
+          </div>
+          <div class="form-group">
+            <label for="fw-preset-remote">远端端口</label>
+            <input id="fw-preset-remote" type="number" min="1" max="65535" placeholder="18080" />
+          </div>
+          <div class="form-group">
+            <label for="fw-preset-local">本地端口</label>
+            <input id="fw-preset-local" type="number" min="1" max="65535" placeholder="18180" />
+          </div>
+        </div>
+        <div class="fw-add-actions">
+          <button type="button" id="btn-cancel-fw-preset" class="btn btn-xs btn-secondary">取消</button>
+          <button type="button" id="btn-save-fw-preset" class="btn btn-xs btn-primary">保存常用配置</button>
+        </div>
       </div>
       <div class="form-row">
         <div class="form-group">
@@ -689,6 +696,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/app.js?v=20"></script>
 </body>
 </html>

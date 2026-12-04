@@ -85,9 +85,20 @@ def _wait_server_ready(url: str, timeout: float = 12.0) -> bool:
 
 
 def main() -> None:
+    # 若直接传入 `cli` 或任一 CLI 子命令（例如 python run.py runtimes list --json），透传至命令行接口
+    if len(sys.argv) > 1:
+        from backend.cli import SUBCOMMAND_NAMES, main as cli_main
+
+        first = sys.argv[1]
+        if first == "cli":
+            raise SystemExit(cli_main(sys.argv[2:]))
+        if first in SUBCOMMAND_NAMES:
+            raise SystemExit(cli_main(sys.argv[1:]))
+
     parser = argparse.ArgumentParser(description="Colab Station 桌面端管理工具")
     parser.add_argument("--port", type=int, default=18765, help="本地服务端口（默认 18765）")
     parser.add_argument("--web-only", action="store_true", help="仅启动本地服务并在浏览器打开（不创建桌面窗口）")
+    parser.add_argument("--headless", action="store_true", help="仅启动本地 API 服务（不创建桌面窗口也不打开浏览器）")
     args = parser.parse_args()
 
     port = _pick_port(args.port)
@@ -112,9 +123,10 @@ def main() -> None:
         raise RuntimeError(detail)
 
     try:
-        if args.web_only:
-            print(f"[Colab Station] Web 模式已就绪: {url}", flush=True)
-            webbrowser.open(url)
+        if args.web_only or args.headless:
+            print(f"[Colab Station] {'无头' if args.headless else 'Web'} 模式已就绪: {url}", flush=True)
+            if args.web_only:
+                webbrowser.open(url)
             while t.is_alive():
                 time.sleep(0.5)
         else:
@@ -132,6 +144,7 @@ def main() -> None:
                 height=840,
                 min_size=(980, 660),
                 background_color=bg,
+                text_select=True,
             )
 
             tray_lock = threading.Lock()

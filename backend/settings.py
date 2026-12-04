@@ -56,6 +56,14 @@ DEFAULT_PRESET_SCRIPTS: list[dict[str, Any]] = [
     },
 ]
 
+DEFAULT_FORWARD_PRESETS: list[dict[str, Any]] = [
+    {"id": "fw_8188", "note": "", "remote_port": 8188, "local_port": 18188},
+    {"id": "fw_7860", "note": "Gradio", "remote_port": 7860, "local_port": 17860},
+    {"id": "fw_8888", "note": "Jupyter", "remote_port": 8888, "local_port": 18888},
+    {"id": "fw_8000", "note": "", "remote_port": 8000, "local_port": 18000},
+    {"id": "fw_6006", "note": "TensorBoard", "remote_port": 6006, "local_port": 16006},
+]
+
 DEFAULT_CONFIG: dict[str, Any] = {
     "colab_exe": "",
     "proxy_url": "",
@@ -65,7 +73,29 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "browser_authuser": "",
     "theme": "light",
     "preset_scripts": DEFAULT_PRESET_SCRIPTS,
+    "forward_presets": DEFAULT_FORWARD_PRESETS,
 }
+
+
+def _normalize_forward_preset(item: dict[str, Any], *, strict: bool = False) -> dict[str, Any] | None:
+    try:
+        remote_port = int(item.get("remote_port"))
+        local_port = int(item.get("local_port"))
+    except (TypeError, ValueError):
+        if strict:
+            raise ValueError("远端端口和本地端口必须为 1 – 65535 之间的整数")
+        return None
+    if not (1 <= remote_port <= 65535 and 1 <= local_port <= 65535):
+        if strict:
+            raise ValueError("端口号需为 1 – 65535 之间的整数")
+        return None
+    note = str(item.get("note") or "").strip()[:40]
+    return {
+        "id": str(item.get("id") or f"fw_{uuid.uuid4().hex[:8]}"),
+        "note": note,
+        "remote_port": remote_port,
+        "local_port": local_port,
+    }
 
 
 def _normalize_preset(item: dict[str, Any]) -> dict[str, Any]:
@@ -106,6 +136,12 @@ def load_config() -> dict[str, Any]:
         cfg["preset_scripts"] = [_normalize_preset(p) for p in raw_presets if isinstance(p, dict)]
     else:
         cfg["preset_scripts"] = [dict(p) for p in DEFAULT_PRESET_SCRIPTS]
+    raw_fw = cfg.get("forward_presets")
+    if isinstance(raw_fw, list):
+        norm_fw = [_normalize_forward_preset(p) for p in raw_fw if isinstance(p, dict)]
+        cfg["forward_presets"] = [p for p in norm_fw if p is not None]
+    else:
+        cfg["forward_presets"] = [dict(p) for p in DEFAULT_FORWARD_PRESETS]
     return cfg
 
 
@@ -123,8 +159,37 @@ def save_config(updates: dict[str, Any]) -> dict[str, Any]:
     cfg["browser_authuser"] = auth_idx if auth_idx.isdigit() else ""
     if isinstance(cfg.get("preset_scripts"), list):
         cfg["preset_scripts"] = [_normalize_preset(p) for p in cfg["preset_scripts"] if isinstance(p, dict)]
+    if isinstance(cfg.get("forward_presets"), list):
+        norm_fw = [_normalize_forward_preset(p) for p in cfg["forward_presets"] if isinstance(p, dict)]
+        cfg["forward_presets"] = [p for p in norm_fw if p is not None]
     CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
     return cfg
+
+
+def upsert_forward_preset(preset: dict[str, Any]) -> list[dict[str, Any]]:
+    """新增或更新一条常用端口转发配置并保存。"""
+    norm = _normalize_forward_preset(preset, strict=True)
+    assert norm is not None
+    cfg = load_config()
+    items: list[dict[str, Any]] = list(cfg["forward_presets"])
+    replaced = False
+    for idx, old in enumerate(items):
+        if old.get("id") == norm["id"]:
+            items[idx] = norm
+            replaced = True
+            break
+    if not replaced:
+        items.append(norm)
+    save_config({"forward_presets": items})
+    return items
+
+
+def delete_forward_preset(preset_id: str) -> list[dict[str, Any]]:
+    """删除指定 ID 的常用端口转发配置。"""
+    cfg = load_config()
+    items = [p for p in cfg["forward_presets"] if p.get("id") != preset_id]
+    save_config({"forward_presets": items})
+    return items
 
 
 def upsert_preset(preset: dict[str, Any]) -> list[dict[str, Any]]:
@@ -278,3 +343,15 @@ def build_subprocess_env(cfg: dict[str, Any] | None = None) -> dict[str, str]:
         env["no_proxy"] = "localhost,127.0.0.1,::1"
         env["NO_PROXY"] = "localhost,127.0.0.1,::1"
     return env
+
+
+def resolve_ssh_proxy_bridge() -> Path | None:
+    """解析 SSH 兼容桥接脚本路径（同时兼容源码目录与 PyInstaller _MEIPASS 单文件包）。"""
+    candidates = [
+        RESOURCE_ROOT / "backend" / "ssh_proxy_bridge.py",
+        Path(__file__).resolve().with_name("ssh_proxy_bridge.py"),
+    ]
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None

@@ -21,6 +21,7 @@ from .settings import (
     load_config,
     resolve_colab_exe,
     resolve_colab_uv_python,
+    resolve_ssh_proxy_bridge,
 )
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -28,10 +29,101 @@ COLAB_CONFIG_ROOT = Path.home() / ".config" / "colab-cli"
 
 _DRIVE_LOCK = threading.Lock()
 _DRIVE_MOUNT_CACHE: dict[str, bool] = {}
+_SYNC_LOCK = threading.Lock()
 
 _WEB_OPTS_LOCK = threading.Lock()
 _WEB_OPTS_CACHE: tuple[float, dict[str, Any]] | None = None
 _DEFAULT_RUNTIME_VERSIONS = ["2026.10", "2026.07", "2026.04", "2026.01"]
+_CANCEL_TLS = threading.local()
+
+
+def bind_cancel_event(event: threading.Event | None) -> None:
+    """在当前工作线程绑定或解除取消信号，使长耗时子进程可被立即中断。"""
+    _CANCEL_TLS.event = event
+
+
+def _get_cancel_event() -> threading.Event | None:
+    return getattr(_CANCEL_TLS, "event", None)
+
+
+def _kill_proc_tree(proc: subprocess.Popen) -> None:
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    if os.name == "nt":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=8,
+                creationflags=CREATE_NO_WINDOW,
+            )
+        except Exception:
+            pass
+
+
+def _run_cancellable_subprocess(
+    cmd: list[str],
+    env: dict[str, str],
+    timeout: int,
+) -> tuple[int, str, str]:
+    cancel_ev = _get_cancel_event()
+    if cancel_ev is None:
+        proc = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+            env=env,
+            creationflags=CREATE_NO_WINDOW,
+        )
+        return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+
+    if cancel_ev.is_set():
+        raise InterruptedError("用户已取消申请")
+
+    proc = subprocess.Popen(
+        cmd,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        env=env,
+        creationflags=CREATE_NO_WINDOW,
+    )
+    result_box: dict[str, Any] = {}
+    done_ev = threading.Event()
+
+    def _reader() -> None:
+        try:
+            out, err = proc.communicate()
+            result_box["rc"] = proc.returncode
+            result_box["out"] = (out or "").strip()
+            result_box["err"] = (err or "").strip()
+        except Exception as exc:
+            result_box["exc"] = exc
+        finally:
+            done_ev.set()
+
+    threading.Thread(target=_reader, daemon=True).start()
+    deadline = time.monotonic() + max(1, timeout)
+    while not done_ev.wait(0.15):
+        if cancel_ev.is_set():
+            _kill_proc_tree(proc)
+            done_ev.wait(1.5)
+            raise InterruptedError("用户已取消申请")
+        if time.monotonic() >= deadline:
+            _kill_proc_tree(proc)
+            done_ev.wait(1.5)
+            raise subprocess.TimeoutExpired(cmd, timeout)
+
+    if "exc" in result_box:
+        raise result_box["exc"]
+    return int(result_box.get("rc", -1)), result_box.get("out", ""), result_box.get("err", "")
 
 _ACCOUNT_LINE_RE = re.compile(
     r"^(?P<active>\*)?\s*(?P<name>[^\s|]+)\s*\|\s*email:\s*(?P<email>[^|]+?)\s*"
@@ -55,83 +147,129 @@ def _require_colab_exe() -> str:
 def _run_colab(args: list[str], timeout: int = 30) -> tuple[int, str, str]:
     exe = _require_colab_exe()
     env = build_subprocess_env()
-    proc = subprocess.run(
-        [exe, *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        env=env,
-        creationflags=CREATE_NO_WINDOW,
-    )
-    return proc.returncode, (proc.stdout or "").strip(), (proc.stderr or "").strip()
+    return _run_cancellable_subprocess([exe, *args], env=env, timeout=timeout)
 
 
 def _active_account_name() -> str:
-    accounts = list_accounts()
-    for acc in accounts:
-        if acc.get("active"):
-            return str(acc["name"])
+    """优先极速读取 accounts.json 中的活跃账号名，避免每次同步都拉起 `colab account list` 子进程。"""
+    accounts_file = COLAB_CONFIG_ROOT / "accounts.json"
+    if accounts_file.is_file():
+        try:
+            data = json.loads(accounts_file.read_text(encoding="utf-8"))
+            active = str((data or {}).get("active") or "").strip()
+            if active:
+                return active
+        except Exception:
+            pass
+    try:
+        accounts = list_accounts()
+        for acc in accounts:
+            if acc.get("active"):
+                return str(acc["name"])
+    except Exception:
+        pass
     return "default"
 
 
+def _parse_iso_ts(val: Any) -> float:
+    if not val:
+        return 0.0
+    try:
+        from datetime import datetime
+
+        return datetime.fromisoformat(str(val).replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return 0.0
+
+
+def _merge_session_records(
+    r_val: dict[str, Any],
+    a_val: dict[str, Any],
+    root_mtime: float = 0.0,
+    acct_mtime: float = 0.0,
+) -> dict[str, Any]:
+    """合并双端 sessions.json 同名条目：保留较新 Token 且绝不抹除已有的 kernel_id / session_id。"""
+    r_ep = str(r_val.get("endpoint") or "")
+    a_ep = str(a_val.get("endpoint") or "")
+    r_exp = _parse_iso_ts(r_val.get("token_expires_at"))
+    a_exp = _parse_iso_ts(a_val.get("token_expires_at"))
+
+    if r_ep and a_ep and r_ep != a_ep:
+        if r_exp != a_exp:
+            return dict(r_val if r_exp > a_exp else a_val)
+        return dict(r_val if root_mtime > acct_mtime else a_val)
+
+    if r_exp != a_exp:
+        base, other = (r_val, a_val) if r_exp > a_exp else (a_val, r_val)
+    elif root_mtime != acct_mtime:
+        base, other = (r_val, a_val) if root_mtime > acct_mtime else (a_val, r_val)
+    else:
+        # 同优先级下优先保留活跃账号侧，再用另一侧非空状态字段补齐
+        base, other = (a_val, r_val)
+
+    merged = dict(base)
+    for field in ("kernel_id", "session_id", "last_execution", "running"):
+        if not merged.get(field) and other.get(field):
+            merged[field] = other[field]
+    return merged
+
+
 def sync_session_files(session_name: str | None = None, account: str | None = None) -> None:
-    """双向同步 ~/.config/colab-cli/sessions.json 与 accounts/<account>/sessions.json，消除会话割裂。"""
+    """双向同步 ~/.config/colab-cli/sessions.json 与 accounts/<account>/sessions.json，消除会话割裂（线程安全）。"""
     acc = account or _active_account_name()
     root_file = COLAB_CONFIG_ROOT / "sessions.json"
     acct_file = COLAB_CONFIG_ROOT / "accounts" / acc / "sessions.json"
-    acct_file.parent.mkdir(parents=True, exist_ok=True)
 
-    root_data: dict[str, Any] = {}
-    acct_data: dict[str, Any] = {}
-    if root_file.exists():
-        try:
-            root_data = json.loads(root_file.read_text(encoding="utf-8"))
-        except Exception:
+    with _SYNC_LOCK:
+        acct_file.parent.mkdir(parents=True, exist_ok=True)
+        root_data: dict[str, Any] = {}
+        acct_data: dict[str, Any] = {}
+        root_mtime = root_file.stat().st_mtime if root_file.exists() else 0.0
+        acct_mtime = acct_file.stat().st_mtime if acct_file.exists() else 0.0
+        if root_file.exists():
+            try:
+                root_data = json.loads(root_file.read_text(encoding="utf-8"))
+            except Exception:
+                root_data = {}
+        if acct_file.exists():
+            try:
+                acct_data = json.loads(acct_file.read_text(encoding="utf-8"))
+            except Exception:
+                acct_data = {}
+
+        if not isinstance(root_data, dict):
             root_data = {}
-    if acct_file.exists():
-        try:
-            acct_data = json.loads(acct_file.read_text(encoding="utf-8"))
-        except Exception:
+        if not isinstance(acct_data, dict):
             acct_data = {}
 
-    if not isinstance(root_data, dict):
-        root_data = {}
-    if not isinstance(acct_data, dict):
-        acct_data = {}
+        changed_root = False
+        changed_acct = False
+        keys = [session_name] if session_name else list(set(root_data.keys()) | set(acct_data.keys()))
+        for k in keys:
+            if not k:
+                continue
+            r_val = root_data.get(k)
+            a_val = acct_data.get(k)
+            if r_val and not a_val:
+                acct_data[k] = r_val
+                changed_acct = True
+            elif a_val and not r_val:
+                root_data[k] = a_val
+                changed_root = True
+            elif isinstance(r_val, dict) and isinstance(a_val, dict):
+                if r_val != a_val:
+                    merged = _merge_session_records(r_val, a_val, root_mtime, acct_mtime)
+                    if merged != r_val:
+                        root_data[k] = merged
+                        changed_root = True
+                    if merged != a_val:
+                        acct_data[k] = merged
+                        changed_acct = True
 
-    changed_root = False
-    changed_acct = False
-    keys = [session_name] if session_name else list(set(root_data.keys()) | set(acct_data.keys()))
-    for k in keys:
-        if not k:
-            continue
-        r_val = root_data.get(k)
-        a_val = acct_data.get(k)
-        if r_val and not a_val:
-            acct_data[k] = r_val
-            changed_acct = True
-        elif a_val and not r_val:
-            root_data[k] = a_val
-            changed_root = True
-        elif isinstance(r_val, dict) and isinstance(a_val, dict):
-            # 以更新时间或包含最新 endpoint 为准
-            if r_val != a_val:
-                # 优先保留带 created_at 较新的记录
-                r_ts = float(r_val.get("created_at") or 0)
-                a_ts = float(a_val.get("created_at") or 0)
-                if r_ts >= a_ts:
-                    acct_data[k] = r_val
-                    changed_acct = True
-                else:
-                    root_data[k] = a_val
-                    changed_root = True
-
-    if changed_root:
-        root_file.write_text(json.dumps(root_data, indent=2), encoding="utf-8")
-    if changed_acct:
-        acct_file.write_text(json.dumps(acct_data, indent=2), encoding="utf-8")
+        if changed_root:
+            root_file.write_text(json.dumps(root_data, indent=2), encoding="utf-8")
+        if changed_acct:
+            acct_file.write_text(json.dumps(acct_data, indent=2), encoding="utf-8")
 
 
 def _is_empty_default_placeholder(item: dict[str, Any]) -> bool:
@@ -476,14 +614,15 @@ def stop_runtime(session_name: str) -> dict[str, Any]:
 
     # 同步删除根 sessions.json 中的残留条目
     root_file = COLAB_CONFIG_ROOT / "sessions.json"
-    if root_file.exists():
-        try:
-            d = json.loads(root_file.read_text(encoding="utf-8"))
-            if isinstance(d, dict) and session_name in d:
-                del d[session_name]
-                root_file.write_text(json.dumps(d, indent=2), encoding="utf-8")
-        except Exception:
-            pass
+    with _SYNC_LOCK:
+        if root_file.exists():
+            try:
+                d = json.loads(root_file.read_text(encoding="utf-8"))
+                if isinstance(d, dict) and session_name in d:
+                    del d[session_name]
+                    root_file.write_text(json.dumps(d, indent=2), encoding="utf-8")
+            except Exception:
+                pass
     return {"stopped": True, "session_name": session_name, "output": out}
 
 
@@ -493,20 +632,9 @@ def _run_uv_colab_python(code: str, timeout: int = 35) -> dict[str, Any]:
     if not py:
         raise RuntimeError("未找到 google-colab-cli 的 uv Python 隔离环境，无法执行底层认领/清场。")
     env = build_subprocess_env()
-    p = subprocess.run(
-        [py, "-c", code],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        env=env,
-        creationflags=CREATE_NO_WINDOW,
-    )
-    out = (p.stdout or "").strip()
-    err = (p.stderr or "").strip()
-    if p.returncode != 0:
-        raise RuntimeError(err or out or f"colab_cli 脚本执行失败 (rc={p.returncode})")
+    rc, out, err = _run_cancellable_subprocess([py, "-c", code], env=env, timeout=timeout)
+    if rc != 0:
+        raise RuntimeError(err or out or f"colab_cli 脚本执行失败 (rc={rc})")
     for line in reversed(out.splitlines()):
         line = line.strip()
         if line.startswith("{") and line.endswith("}"):
@@ -569,6 +697,10 @@ acc_str = _enum_str(chosen.accelerator, "NONE")
 var_str = _enum_str(chosen.variant, "DEFAULT")
 shape_str = _enum_str(getattr(chosen, "machine_shape", None), "STANDARD", prefer_name=True)
 
+existing = state.store.get({session_name!r})
+keep_kid = existing.kernel_id if (existing and existing.endpoint == chosen.endpoint) else None
+keep_sid = existing.session_id if (existing and existing.endpoint == chosen.endpoint) else None
+
 s = SessionState(
     name={session_name!r},
     token=chosen.runtime_proxy_info.token,
@@ -577,6 +709,8 @@ s = SessionState(
     variant=var_str,
     accelerator=acc_str,
     machine_shape=shape_str,
+    kernel_id=keep_kid,
+    session_id=keep_sid,
 )
 _apply_proxy_info(s, chosen.runtime_proxy_info)
 state.store.add(s)
@@ -680,16 +814,32 @@ def open_in_browser(session_name: str) -> dict[str, Any]:
 
 
 def open_ssh_terminal(session_name: str) -> dict[str, Any]:
-    """一键在 Windows Terminal (或 PowerShell 新窗口) 中启动 `colab ssh -s <session_name>` 交互式终端。"""
+    """一键在 Windows Terminal (或 PowerShell 新窗口) 中启动交互式 SSH 终端；优先复用本地 SSH 网关避免 429 冲突。"""
     import base64
 
     sync_session_files(session_name)
     exe = _require_colab_exe()
+    uv_py = resolve_colab_uv_python()
+    bridge = resolve_ssh_proxy_bridge()
+    ssh_exe = shutil.which("ssh")
     env = build_subprocess_env()
     safe_sess = session_name.replace('"', "")
+    if ssh_exe:
+        from .tunnel_manager import tunnel_manager
+
+        mux_port = tunnel_manager.ensure_mux(session_name)
+        launch_line = (
+            f'& "{ssh_exe}" -p {mux_port} '
+            "-o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR "
+            "-t root@127.0.0.1 'cd /content 2>/dev/null; exec ${SHELL:-/bin/bash} -l'"
+        )
+    elif uv_py and bridge is not None:
+        launch_line = f'& "{uv_py}" "{bridge}" ssh -s "{safe_sess}"'
+    else:
+        launch_line = f'& "{exe}" ssh -s "{safe_sess}"'
     ps_script = (
         f'Write-Host "正在连接 Colab 运行时 [{safe_sess}] SSH 终端..." -ForegroundColor Cyan\n'
-        f'& "{exe}" ssh -s "{safe_sess}"\n'
+        f"{launch_line}\n"
         'Write-Host ""\n'
         'Write-Host "SSH 会话已退出。" -ForegroundColor Yellow\n'
         'Read-Host "按回车关闭窗口"\n'

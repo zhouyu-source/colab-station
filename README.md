@@ -36,17 +36,18 @@
 - **精细化运行时创建**：
   - 按当前账号实际可用权限动态过滤硬件加速器（`T4` / `L4` / `A100` / `H100` / `G4` / `TPU` 等）与 High-RAM 高内存可用状态。
   - 与 Colab 网页端同步运行时类型（`Python 3` / `R` / `Julia`）及运行时版本，选择硬件后自动生成 `<硬件>-XXXX` 会话名。
-  - 针对 `A100` 提供“不要 40G 显存版本”筛选，支持分配到非目标配置时的自动释放重试、创建成功后自动挂载 Google Drive 以及 Windows 桌面通知与提示音。
+  - 针对 `A100` 提供“不要 40G 显存版本”筛选，支持**多任务并行申请**与**独立即时取消**、分配到非目标配置时的自动释放重试、创建成功后自动挂载 Google Drive 以及 Windows 桌面通知与提示音。
 - **全生命周期会话操作与负载监视**：
-  - **实时负载监视器**：每 5 秒自动探测已纳管运行时的 **CPU 利用率/核心数/负载/内存**、**GPU 核心利用率/显存占用/温度** 以及 **`/content` 硬盘空间占比**，支持局部平滑刷新与随时暂停/手动采样。
-  - **SSH 交互终端**：一键唤起 Windows Terminal / PowerShell 进入 `colab ssh -s <会话名>`。
+  - **实时负载监视器**：每 5 秒自动探测已纳管运行时的 **CPU 利用率/核心数/负载/内存**、**GPU 核心利用率/显存占用/温度** 以及 **`/content` 硬盘空间占比**，基于持久 WebSocket 内核连接池极速采样并自动清理孤立冗余内核。
+  - **SSH 交互终端与单网关多路复用**：一键唤起 Windows Terminal / PowerShell 连接远端容器；通过本地共享 SSH 多路复用网关消除 `HTTP 429` 并发冲突，并兼容修复 `google-colab-cli 0.8.0` 握手 `HTTP 403` 问题。
   - **Google Drive 挂载**：支持一键静默挂载/卸载云盘并自动探测当前挂载状态。
   - **防休眠保活**：后台定时发送保活心跳（间隔可在 `60 - 3600` 秒之间自定义）。
-  - **原生 SSH 端口转发**：通过 `colab ssh --proxy-mode` 将远端服务端口映射至本机 `127.0.0.1`，无需 WSL。
-  - 支持单个“销毁实例”及顶部一键“销毁所有实例”。
+  - **原生 SSH 端口转发**：通过本地回环 SSH 复用网关将远端服务端口映射至本机 `127.0.0.1`，无需 WSL；支持自定义常用转发配置（备注、远端端口、本地端口），并在销毁或外部卸载实例时自动跟随关闭。
+  - **CLI 与实时双向同步**：内置 `colab-station` 命令行接口及 SSE 事件推送，CLI 操作可毫秒级实时同步至桌面端界面。
+  - 支持单个“销毁实例”、接管外部/网页实例及顶部一键“销毁所有实例”。
 
 ### 2. 控制台与一键指令
-- **安全命令执行引擎**：向指定运行时的远程环境投递 Bash 命令或 Python 脚本（具备 35 秒超时保护），支持 `Ctrl + Enter` 快捷执行，并自动识别输出中的 Cloudflare 隧道 URL。
+- **持久 WebSocket 远程执行引擎**：向指定运行时的远程环境秒级投递 Bash 命令或 Python 脚本，日志输出框支持自由拖拽调整高度与鼠标框选复制，并自动识别输出中的 Cloudflare 隧道 URL。
 - **自定义一键指令库**：支持新建、编辑、删除指令、将编辑器当前内容存为指令，以及 JSON 批量合并/覆盖导入与导出。
 
 ### 3. CLI 检测与一键安装
@@ -135,14 +136,17 @@ colab-station/
 ├── backend/
 │   ├── __init__.py
 │   ├── app_icon.py         # 闪电 SVG / 多尺寸 ICO 图标生成与解析
+│   ├── cli.py              # colab-station 命令行接口与服务代理调度
 │   ├── colab_bridge.py     # google-colab-cli 命令与远端配额/选项封装
 │   ├── env_setup.py        # CLI、uv、OpenSSH 与本地账号状态检测及安装
+│   ├── events.py           # SSE 实时事件广播器（CLI 与 UI 状态同步）
 │   ├── keepalive.py        # 运行时防休眠后台心跳调度器
-│   ├── provisioner.py      # 运行时异步分配、规格校验重试与 Windows 通知
-│   ├── safe_exec.py        # 远端 Bash / Python 安全执行引擎及 CPU/GPU/硬盘负载采样
+│   ├── provisioner.py      # 多任务并发申请、即时取消、规格校验与 Windows 通知
+│   ├── safe_exec.py        # 持久 WebSocket 远程执行引擎及 CPU/GPU/硬盘负载采样
 │   ├── server.py           # FastAPI REST API 与前端静态资源服务
 │   ├── settings.py         # 应用配置、路径（含 PyInstaller 冻结适配）与预设管理
-│   └── tunnel_manager.py   # 原生 SSH 本地端口转发进程管理
+│   ├── ssh_proxy_bridge.py # google-colab-cli SSH WebSocket 握手兼容桥接
+│   └── tunnel_manager.py   # 单网关共享 SSH 多路复用与原生端口转发进程管理
 ├── frontend/
 │   ├── index.html          # 单页桌面控制台骨架与 SVG 图标库
 │   ├── styles.css          # 浅色/深色双主题样式与自定义下拉组件
