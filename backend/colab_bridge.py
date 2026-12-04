@@ -273,19 +273,10 @@ def sync_session_files(session_name: str | None = None, account: str | None = No
 
 
 def _is_empty_default_placeholder(item: dict[str, Any]) -> bool:
-    """判断是否为 colab-ext 删除最后一个账号后自动回填的空白 default 占位配置。"""
+    """判断是否为 colab-ext 自动生成的未绑定邮箱的 default 默认占位配置。"""
     name = str(item.get("name") or "").strip().lower()
     email = str(item.get("email") or "").strip()
-    colab_auth = str(item.get("colab_auth") or "").strip().lower()
-    drive_auth = str(item.get("drive_auth") or "").strip().lower()
-    sessions = str(item.get("sessions_summary") or "").strip()
-    return (
-        name == "default"
-        and (not email or email == "-")
-        and colab_auth.startswith("missing")
-        and drive_auth.startswith("missing")
-        and sessions in ("0", "")
-    )
+    return name == "default" and (not email or email == "-")
 
 
 def list_accounts() -> list[dict[str, Any]]:

@@ -311,23 +311,8 @@
           <div id="env-checks-grid" class="env-grid"></div>
 
           <div class="panel-card" style="margin-top: 16px;">
-            <div class="panel-head">
-              <div>
-                <h3><svg class="ic"><use href="#i-box"/></svg>安装或升级 google-colab-cli</h3>
-                <p class="muted">优先通过 uv 独立工具环境安装，隔离无冲突，未安装 uv 时自动引导下载。</p>
-              </div>
-            </div>
-            <div class="action-bar">
-              <select id="install-method" style="width: 260px;">
-                <option value="auto">自动选择（优先 uv，失败回落 pip）</option>
-                <option value="uv">使用 uv tool 安装</option>
-                <option value="pip">使用 pip --user 安装</option>
-              </select>
-              <button id="btn-install-cli" class="btn btn-primary"><svg class="ic"><use href="#i-download"/></svg>一键安装 / 升级</button>
-              <button id="btn-gen-ssh-key" class="btn btn-secondary"><svg class="ic"><use href="#i-key"/></svg>生成 SSH 密钥</button>
-            </div>
-            <div id="update-check-result" class="muted" style="margin-top: 10px;"></div>
-            <pre id="install-log-output" class="terminal-output standalone" style="margin-top: 12px; min-height: 180px;">点击上方「一键安装 / 升级」后，此处将实时显示安装日志...</pre>
+            <div id="update-check-result" class="muted" style="margin-bottom: 10px; display: none;"></div>
+            <pre id="install-log-output" class="terminal-output standalone" style="min-height: 220px;">点击上方对应卡片中的安装、升级或生成密钥按钮后，此处将实时显示执行日志...</pre>
           </div>
         </section>
 

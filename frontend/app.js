@@ -345,6 +345,46 @@ function setHeaderActionsSyncing(syncing) {
   }
 }
 
+function isAuthorizedAccount(acc) {
+  if (!acc) return false;
+  const colabAuth = String(acc.colab_auth || "").trim().toLowerCase();
+  const email = String(acc.email || "").trim();
+  if (colabAuth && !colabAuth.startsWith("missing")) return true;
+  return Boolean(email && email !== "-" && email.includes("@"));
+}
+
+function syncEnvAuthCardFromAccounts(accounts) {
+  if (!globalState.overview) return;
+  const list = Array.isArray(accounts) ? accounts : [];
+  const authed = list.filter(isAuthorizedAccount);
+  const activeAcc = authed.find((a) => a.active) || authed[0] || null;
+  const env = globalState.overview.env || (globalState.overview.env = {});
+  if (activeAcc) {
+    env.accounts_configured = true;
+    const email = String(activeAcc.email || "").trim();
+    const label = email && email !== "-" ? `${email} (${activeAcc.name})` : activeAcc.name;
+    env.account_summary = `活跃账号: ${label}`;
+  } else {
+    env.accounts_configured = false;
+    env.account_summary = list.length
+      ? `已添加 ${list.length} 个账号，但尚未完成授权`
+      : "请添加并授权 Google 账号后使用云端算力";
+  }
+  renderEnvChecks(env);
+}
+
+function refreshOverviewBackground(forceEnv = false) {
+  if (globalState.refreshing) {
+    globalState.refreshing
+      .catch(() => {})
+      .finally(() => {
+        refreshOverview(false, forceEnv).catch(() => {});
+      });
+    return;
+  }
+  refreshOverview(false, forceEnv).catch(() => {});
+}
+
 async function refreshOverview(showToast = false, forceEnv = false) {
   if (globalState.refreshing) return globalState.refreshing;
   const btn = document.getElementById("btn-global-refresh");
@@ -362,7 +402,7 @@ async function refreshOverview(showToast = false, forceEnv = false) {
       globalState.lastRefreshAt = new Date();
       updateLastRefreshText();
       renderOverview(data);
-      renderEnvChecks(data.env || {});
+      syncEnvAuthCardFromAccounts(data.accounts || []);
       renderAccounts(data.accounts || []);
       globalState.initialReady = true;
       if (showToast) toast("全局状态已刷新");
@@ -1036,63 +1076,88 @@ function renderRuntimeCard(rt) {
   `;
 }
 
-const ENV_ICONS = ["terminal", "box", "user", "shield", "key", "monitor"];
-
 function renderEnvChecks(env) {
   const grid = document.getElementById("env-checks-grid");
   const elapsed = env.elapsed_ms != null ? `检测耗时 ${env.elapsed_ms} ms` : "本地秒检";
   const elBadge = document.getElementById("env-elapsed-badge");
   if (elBadge) elBadge.textContent = elapsed;
 
+  const colabExtMissing = Boolean(env.colab_installed && env.colab_ext_installed === false);
+  const colabDetail = env.colab_path
+    ? colabExtMissing
+      ? `${env.colab_path}（缺少 colab-ext 多账号扩展，点击升级自动补全）`
+      : env.colab_path
+    : "未找到 colab.exe，安装时将自动集成 colab-ext";
+
+  // 严格按照从底层依赖到上层授权的安装顺序排列
   const cards = [
     {
-      title: "google-colab-cli",
-      ok: env.colab_installed,
-      badge: env.colab_installed ? `v${env.colab_version}` : "未安装",
-      detail: env.colab_path || "未找到 colab.exe",
-    },
-    {
-      title: "uv 包管理器",
+      id: "uv",
+      iconName: "box",
+      title: "1. uv 包管理器",
       ok: env.uv_installed,
       badge: env.uv_installed ? "已就绪" : "未安装",
-      detail: env.uv_version || "安装 CLI 时自动拉取或回落 pip",
+      detail: env.uv_version || "推荐前置安装，用于隔离管理 google-colab-cli",
+      actionHtml: `<button type="button" class="btn btn-xs ${env.uv_installed ? "btn-secondary" : "btn-primary"}" data-env-comp="uv" onclick="installEnvComponent('uv', this)">${icon(env.uv_installed ? "arrow-up" : "download")}${env.uv_installed ? "升级 uv" : "一键安装"}</button>`,
     },
     {
-      title: "Google 账号授权",
-      ok: env.accounts_configured,
-      badge: env.accounts_configured ? "已配置" : "未登录",
-      detail: env.account_summary || "请在「账号与设置」中添加并授权 Google 账号",
+      id: "colab",
+      iconName: "terminal",
+      title: "2. google-colab-cli",
+      ok: Boolean(env.colab_installed && !colabExtMissing),
+      badge: env.colab_installed ? `v${env.colab_version || "?"}` : "未安装",
+      detail: colabDetail,
+      actionHtml: `<button type="button" class="btn btn-xs ${env.colab_installed && !colabExtMissing ? "btn-secondary" : "btn-primary"}" data-env-comp="colab" onclick="installEnvComponent('colab', this)">${icon(env.colab_installed ? "arrow-up" : "download")}${env.colab_installed ? "安装 / 升级" : "一键安装"}</button>`,
     },
     {
-      title: "Windows OpenSSH",
+      id: "openssh",
+      iconName: "shield",
+      title: "3. Windows OpenSSH",
       ok: env.ssh_installed,
       badge: env.ssh_installed ? "已就绪" : "缺失",
-      detail: env.ssh_path || "用于交互式终端与原生端口转发",
+      detail: env.ssh_path || "用于交互式 SSH 终端与原生端口转发",
+      actionHtml: `<button type="button" class="btn btn-xs ${env.ssh_installed ? "btn-secondary" : "btn-primary"}" data-env-comp="openssh" onclick="installEnvComponent('openssh', this)">${icon(env.ssh_installed ? "arrow-up" : "download")}${env.ssh_installed ? "安装 / 升级" : "一键安装"}</button>`,
     },
     {
-      title: "SSH 公钥",
+      id: "sshkey",
+      iconName: "key",
+      title: "4. SSH 公钥",
       ok: env.ssh_key_exists,
       badge: env.ssh_key_exists ? "已存在" : "缺失",
-      detail: env.ssh_pubkey_path || "可点击下方「生成 SSH 密钥」自动创建",
+      detail: env.ssh_pubkey_path || "尚未检测到 ~/.ssh/id_ed25519.pub，可一键生成",
+      actionHtml: `<button type="button" class="btn btn-xs ${env.ssh_key_exists ? "btn-secondary" : "btn-primary"}" onclick="generateSshKeyFromCard(this)">${icon("key")}${env.ssh_key_exists ? "重新检测 / 生成" : "生成 SSH 密钥"}</button>`,
     },
     {
-      title: "Windows Terminal",
+      id: "auth",
+      iconName: "user",
+      title: "5. Google 账号授权",
+      ok: env.accounts_configured,
+      badge: env.accounts_configured ? "已配置" : "未登录",
+      detail: env.account_summary || "请添加并授权 Google 账号后使用云端算力",
+      actionHtml: `<button type="button" class="btn btn-xs ${env.accounts_configured ? "btn-secondary" : "btn-primary"}" onclick="promptAddAccountFromEnv()">${icon("user-plus")}添加账号</button>`,
+    },
+    {
+      id: "wt",
+      iconName: "monitor",
+      title: "6. Windows Terminal",
       ok: env.wt_installed,
       badge: env.wt_installed ? "已就绪" : "回落 PowerShell",
-      detail: env.wt_path || env.shell_path || "将使用 PowerShell 新窗口打开",
+      detail: env.wt_path || env.shell_path || "未检测到 wt.exe 时将使用 PowerShell 新窗口",
+      actionHtml: "",
     },
   ];
   grid.innerHTML = cards
     .map(
-      (c, i) => `
-    <div class="env-card ${c.ok ? "" : "is-warn"}">
-      <div class="env-icon">${icon(ENV_ICONS[i])}</div>
+      (c) => `
+    <div class="env-card ${c.ok ? "" : "is-warn"}" id="env-card-${c.id}">
+      <div class="env-icon">${icon(c.iconName)}</div>
       <div class="env-body">
         <div class="env-card-title">
-          <span>${c.title}</span>
+          <span>${escapeHtml(c.title)}</span>
           <span class="badge ${c.ok ? "badge-ok" : "badge-warn"}">${escapeHtml(c.badge)}</span>
         </div>
         <div class="env-card-detail">${escapeHtml(c.detail)}</div>
+        ${c.actionHtml ? `<div class="env-card-actions">${c.actionHtml}</div>` : ""}
       </div>
     </div>
   `
@@ -1434,33 +1499,67 @@ async function actionStopRuntime(sn, btn) {
     danger: true,
   });
   if (!ok) return;
+  let succeeded = false;
   await withBusy(btn, async () => {
     try {
       const res = await api("/api/runtimes/stop", "POST", { session_name: sn });
       const closedCount = Array.isArray(res?.closed_forwards) ? res.closed_forwards.length : 0;
+      if (globalState.overview) {
+        globalState.overview.runtimes = (globalState.overview.runtimes || []).filter(
+          (r) => r.session_name !== sn
+        );
+        globalState.overview.forwards = (globalState.overview.forwards || []).filter(
+          (f) => f.session_name !== sn
+        );
+        if (globalState.overview.keepalives && sn in globalState.overview.keepalives) {
+          delete globalState.overview.keepalives[sn];
+        }
+        renderOverview(globalState.overview);
+      }
       toast(closedCount > 0 ? `已销毁实例 [${sn}]，并自动关闭 ${closedCount} 条端口转发` : `已销毁实例 [${sn}]`);
-      await refreshOverview();
+      succeeded = true;
     } catch (err) {
       toast(`销毁失败: ${err.message}`, "err");
     }
   });
+  if (succeeded) refreshOverviewBackground(false);
 }
 
 async function toggleKeepalive(sn, isRunning, btn) {
+  let succeeded = false;
   await withBusy(btn, async () => {
     try {
       if (isRunning) {
         await api("/api/keepalive/stop", "POST", { session_name: sn });
+        if (globalState.overview) {
+          if (globalState.overview.keepalives) delete globalState.overview.keepalives[sn];
+          (globalState.overview.runtimes || []).forEach((r) => {
+            if (r.session_name === sn) r.keepalive = null;
+          });
+          renderOverview(globalState.overview);
+        }
         toast(`已关闭 [${sn}] 后台防休眠心跳`);
       } else {
-        await api("/api/keepalive/start", "POST", { session_name: sn });
+        const res = await api("/api/keepalive/start", "POST", { session_name: sn });
+        if (globalState.overview) {
+          const ka = res && typeof res === "object" && res.session_name
+            ? res
+            : { session_name: sn, running: true, ok_count: 0, last_status: "已启动" };
+          globalState.overview.keepalives = globalState.overview.keepalives || {};
+          globalState.overview.keepalives[sn] = ka;
+          (globalState.overview.runtimes || []).forEach((r) => {
+            if (r.session_name === sn) r.keepalive = ka;
+          });
+          renderOverview(globalState.overview);
+        }
         toast(`已开启 [${sn}] 后台防休眠心跳`);
       }
-      await refreshOverview();
+      succeeded = true;
     } catch (err) {
       toast(`切换心跳失败: ${err.message}`, "err");
     }
   });
+  if (succeeded) refreshOverviewBackground(false);
 }
 
 function jumpToConsole(sn) {
@@ -1572,15 +1671,28 @@ function openForwardModal(sn) {
 }
 
 async function stopForward(localPort, btn) {
+  let succeeded = false;
   await withBusy(btn, async () => {
     try {
       await api("/api/forwards/stop", "POST", { local_port: localPort });
+      if (globalState.overview) {
+        globalState.overview.forwards = (globalState.overview.forwards || []).filter(
+          (f) => Number(f.local_port) !== Number(localPort)
+        );
+        (globalState.overview.runtimes || []).forEach((r) => {
+          if (Array.isArray(r.forwards)) {
+            r.forwards = r.forwards.filter((f) => Number(f.local_port) !== Number(localPort));
+          }
+        });
+        renderOverview(globalState.overview);
+      }
       toast(`已关闭本地端口 ${localPort} 转发`);
-      await refreshOverview();
+      succeeded = true;
     } catch (err) {
       toast(`关闭转发失败: ${err.message}`, "err");
     }
   });
+  if (succeeded) refreshOverviewBackground(false);
 }
 
 async function openForwardUrl(localPort) {
@@ -1766,6 +1878,27 @@ function handleProvisionStateUpdate(prov, source = "ui") {
       const prefix = isExternal ? "[CLI] " : "";
       if (t.status === "success") {
         toast(`${prefix}运行时 [${t.session_name}] 创建成功！`);
+        if (globalState.overview && t.session_name) {
+          const existing = globalState.overview.runtimes || [];
+          if (!existing.some((r) => r.session_name === t.session_name)) {
+            globalState.overview.runtimes = [
+              ...existing,
+              {
+                session_name: t.session_name,
+                display_name: t.session_name,
+                hardware: t.hardware || t.requested_spec || "GPU",
+                shape: t.shape || "standard",
+                variant: t.variant || "gpu",
+                endpoint: t.endpoint || "正在同步...",
+                status: "ONLINE",
+                adopted: true,
+                forwards: [],
+                keepalive: null,
+              },
+            ];
+            renderOverview(globalState.overview);
+          }
+        }
       } else if (t.status === "error") {
         toast(`${prefix}运行时 [${t.session_name}] 创建失败: ${t.error}`, "err");
       }
@@ -1781,7 +1914,7 @@ function handleProvisionStateUpdate(prov, source = "ui") {
   }
 
   if (newlyFinished) {
-    refreshOverview(false, false);
+    refreshOverviewBackground(false);
   }
 }
 
@@ -1864,35 +1997,87 @@ async function runConsoleSync() {
 
 /* ==================== CLI 一键安装与设置 ==================== */
 
-async function startInstallCli() {
-  const method = document.getElementById("install-method").value;
+function appendInstallLog(line) {
+  const logEl = document.getElementById("install-log-output");
+  if (!logEl) return;
+  const ts = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+  const prev = logEl.textContent || "";
+  const placeholder = "点击上方对应卡片中的安装";
+  logEl.textContent = prev.startsWith(placeholder) ? `[${ts}] ${line}` : `${prev}\n[${ts}] ${line}`;
+  logEl.scrollTop = logEl.scrollHeight;
+}
+
+async function installEnvComponent(component, btn) {
   try {
-    const res = await api("/api/env/install-cli", "POST", { method, upgrade: true });
+    const res = await api("/api/env/install-component", "POST", { component, method: "auto", upgrade: true });
+    if (!res.started) {
+      return toast(res.message || "已有安装/升级任务正在运行中", "warn");
+    }
     toast(res.message, "info");
-    setBusy(document.getElementById("btn-install-cli"), true);
+    if (btn) setBusy(btn, true);
     if (globalState.installPollTimer) clearInterval(globalState.installPollTimer);
-    globalState.installPollTimer = setInterval(pollInstallStatus, 1200);
+    globalState.installPollTimer = setInterval(pollInstallStatus, 1000);
     pollInstallStatus();
   } catch (err) {
-    toast(`启动安装失败: ${err.message}`, "err");
+    toast(`启动任务失败: ${err.message}`, "err");
   }
+}
+
+async function generateSshKeyFromCard(btn) {
+  let succeeded = false;
+  await withBusy(btn, async () => {
+    try {
+      const res = await api("/api/env/ssh-keygen", "POST");
+      appendInstallLog(`${res.message}${res.pubkey_path ? ` (${res.pubkey_path})` : ""}`);
+      if (globalState.overview) {
+        globalState.overview.env = globalState.overview.env || {};
+        globalState.overview.env.ssh_key_exists = true;
+        if (res.pubkey_path) globalState.overview.env.ssh_pubkey_path = res.pubkey_path;
+        renderOverview(globalState.overview);
+        renderEnvChecks(globalState.overview.env);
+      }
+      toast(res.message);
+      succeeded = true;
+    } catch (err) {
+      appendInstallLog(`[错误] 生成 SSH 密钥失败: ${err.message}`);
+      toast(err.message, "err");
+    }
+  });
+  if (succeeded) refreshOverviewBackground(true);
+}
+
+async function promptAddAccountFromEnv() {
+  document.getElementById("btn-add-account")?.click();
 }
 
 async function pollInstallStatus() {
   try {
     const snap = await api("/api/env/install-status");
     const logEl = document.getElementById("install-log-output");
-    logEl.textContent = (snap.logs || []).join("\n") || "准备中...";
-    logEl.scrollTop = logEl.scrollHeight;
+    if (logEl) {
+      logEl.textContent = (snap.logs || []).join("\n") || "准备中...";
+      logEl.scrollTop = logEl.scrollHeight;
+    }
     if (!snap.running && globalState.installPollTimer) {
       clearInterval(globalState.installPollTimer);
       globalState.installPollTimer = null;
-      setBusy(document.getElementById("btn-install-cli"), false);
+      document.querySelectorAll("[data-env-comp]").forEach((el) => setBusy(el, false));
+      const names = { uv: "uv 包管理器", colab: "google-colab-cli", openssh: "Windows OpenSSH" };
+      const label = names[snap.component] || "组件";
       if (snap.status === "success") {
-        toast("google-colab-cli 安装/升级成功！");
-        await refreshOverview(false, true);
+        if (snap.environment) {
+          if (globalState.overview) {
+            globalState.overview.env = snap.environment;
+            renderOverview(globalState.overview);
+            syncEnvAuthCardFromAccounts(globalState.overview.accounts || []);
+          } else {
+            renderEnvChecks(snap.environment);
+          }
+        }
+        toast(`${label} 安装 / 升级成功！`);
+        refreshOverviewBackground(true);
       } else if (snap.status === "error") {
-        toast(`安装失败: ${snap.error}`, "err");
+        toast(`${label} 安装失败: ${snap.error}`, "err");
       }
     }
   } catch {}
@@ -1916,15 +2101,27 @@ async function loadSettingsUI() {
 }
 
 async function switchAccount(name, btn) {
+  let succeeded = false;
   await withBusy(btn, async () => {
     try {
       await api("/api/accounts/switch", "POST", { account_name: name });
+      if (globalState.overview) {
+        const nextAccounts = (globalState.overview.accounts || []).map((a) => ({
+          ...a,
+          active: a.name === name,
+        }));
+        globalState.overview.accounts = nextAccounts;
+        renderAccounts(nextAccounts);
+        syncEnvAuthCardFromAccounts(nextAccounts);
+        renderOverview(globalState.overview);
+      }
       toast(`已切换至账号 ${name}`);
-      await refreshOverview();
+      succeeded = true;
     } catch (err) {
       toast(`切换失败: ${err.message}`, "err");
     }
   });
+  if (succeeded) refreshOverviewBackground(false);
 }
 
 async function reloginAccount(name, btn) {
@@ -1944,15 +2141,27 @@ async function removeAccount(name, isActive, btn) {
     : `确定要删除备用账号「${name}」吗？`;
   const ok = await confirmDialog({ title: "删除账号", message: tip, okText: "删除", danger: true });
   if (!ok) return;
+  let succeeded = false;
   await withBusy(btn, async () => {
     try {
       await api("/api/accounts/remove", "POST", { account_name: name });
+      if (globalState.overview) {
+        const remaining = (globalState.overview.accounts || []).filter((a) => a.name !== name);
+        if (isActive && remaining.length && !remaining.some((a) => a.active)) {
+          remaining[0] = { ...remaining[0], active: true };
+        }
+        globalState.overview.accounts = remaining;
+        renderAccounts(remaining);
+        syncEnvAuthCardFromAccounts(remaining);
+        renderOverview(globalState.overview);
+      }
       toast(`已删除账号 [${name}]`);
-      await refreshOverview(false, true);
+      succeeded = true;
     } catch (err) {
       toast(`删除账号失败: ${err.message}`, "err");
     }
   });
+  if (succeeded) refreshOverviewBackground(true);
 }
 
 /* ==================== 自定义下拉框（替代原生 OS select 弹出菜单） ==================== */
@@ -2574,9 +2783,35 @@ document.addEventListener("DOMContentLoaded", async () => {
     closeModals();
     toast(`正在建立本地转发 127.0.0.1:${local_port} -> ${session_name}:${remote_port}...`, "info");
     try {
-      await api("/api/forwards/start", "POST", { session_name, remote_port, local_port });
+      const fw = await api("/api/forwards/start", "POST", { session_name, remote_port, local_port });
+      if (globalState.overview) {
+        const entry =
+          fw && typeof fw === "object" && fw.local_port
+            ? fw
+            : {
+                session_name,
+                remote_port,
+                local_port,
+                local_url: `http://127.0.0.1:${local_port}`,
+                listening: true,
+                alive: true,
+              };
+        const rest = (globalState.overview.forwards || []).filter(
+          (f) => Number(f.local_port) !== Number(local_port)
+        );
+        rest.push(entry);
+        globalState.overview.forwards = rest;
+        (globalState.overview.runtimes || []).forEach((r) => {
+          if (r.session_name === session_name) {
+            const rf = (r.forwards || []).filter((f) => Number(f.local_port) !== Number(local_port));
+            rf.push(entry);
+            r.forwards = rf;
+          }
+        });
+        renderOverview(globalState.overview);
+      }
       toast(`端口转发就绪: http://127.0.0.1:${local_port}`);
-      await refreshOverview();
+      refreshOverviewBackground(false);
     } catch (err) {
       toast(`端口转发失败: ${err.message}`, "err");
     }
@@ -2591,15 +2826,24 @@ document.addEventListener("DOMContentLoaded", async () => {
       danger: true,
     });
     if (!ok) return;
+    let succeeded = false;
     await withBusy(btn, async () => {
       try {
         const res = await api("/api/runtimes/unassign-all", "POST");
+        if (globalState.overview) {
+          globalState.overview.runtimes = [];
+          globalState.overview.forwards = [];
+          globalState.overview.keepalives = {};
+          if (res?.usage) globalState.overview.usage = res.usage;
+          renderOverview(globalState.overview);
+        }
         toast(`已销毁全部 ${res.count} 个实例，当前消耗 ${res.usage?.usage_rate_hr ?? 0}/hr`);
-        await refreshOverview();
+        succeeded = true;
       } catch (err) {
         toast(`销毁所有实例失败: ${err.message}`, "err");
       }
     });
+    if (succeeded) refreshOverviewBackground(false);
   });
 
   // 一键指令管理事件
@@ -2655,20 +2899,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     withBusy(e.currentTarget, async () => {
       try {
         const env = await api("/api/env?check_update=true");
-        document.getElementById("update-check-result").textContent = env.update_status || "已是最新版本";
+        const box = document.getElementById("update-check-result");
+        if (box) {
+          box.textContent = env.update_status || "已是最新版本";
+          box.style.display = "block";
+        }
         toast("版本检查完成");
-      } catch (err) {
-        toast(err.message, "err");
-      }
-    })
-  );
-  document.getElementById("btn-install-cli").addEventListener("click", startInstallCli);
-  document.getElementById("btn-gen-ssh-key").addEventListener("click", (e) =>
-    withBusy(e.currentTarget, async () => {
-      try {
-        const res = await api("/api/env/ssh-keygen", "POST");
-        toast(res.message);
-        await refreshOverview(false, true);
       } catch (err) {
         toast(err.message, "err");
       }

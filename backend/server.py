@@ -156,6 +156,12 @@ class InstallCliReq(BaseModel):
     upgrade: bool = True
 
 
+class InstallComponentReq(BaseModel):
+    component: str = Field(..., pattern="^(uv|colab|openssh)$")
+    method: str = Field(default="auto", pattern="^(auto|uv|pip)$")
+    upgrade: bool = True
+
+
 class AccountLoginReq(BaseModel):
     account_name: str | None = None
     is_new: bool = False
@@ -268,6 +274,16 @@ def api_env(check_update: bool = False, force: bool = False):
 @app.post("/api/env/install-cli")
 def api_install_cli(req: InstallCliReq):
     return _wrap(install_manager.start_install, method=req.method, upgrade=req.upgrade)
+
+
+@app.post("/api/env/install-component")
+def api_install_component(req: InstallComponentReq):
+    return _wrap(
+        install_manager.start_component_task,
+        component=req.component,
+        method=req.method,
+        upgrade=req.upgrade,
+    )
 
 
 @app.get("/api/env/install-status")

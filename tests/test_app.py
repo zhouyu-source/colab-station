@@ -1331,3 +1331,179 @@ def test_ssh_mux_gateway_shares_single_proxy_across_forwards_and_terminal(monkey
         assert closed == [18888]
         assert tm.get_mux_port("CPU-MUX") is None
         assert proxy_procs[0][1].terminated is True
+
+
+def test_env_colab_ext_wiring_and_component_install_layout(tmp_path: Path, monkeypatch):
+    # 1. 验证 ensure_colab_ext 在本地存在 ~/.colab-ext 时可自动将 colab_ext.pth 写入 site-packages
+    fake_home = tmp_path / "home"
+    ext_pkg = fake_home / ".colab-ext" / "colab_ext"
+    ext_pkg.mkdir(parents=True)
+    (fake_home / ".colab-ext" / "colab_ext_loader.py").write_text("# loader\n", encoding="utf-8")
+    (ext_pkg / "inject.py").write_text(
+        "from pathlib import Path\n"
+        "def ensure(site_dir=None, copy_source=True, quiet=False):\n"
+        "    p = Path(site_dir) / 'colab_ext.pth'\n"
+        "    p.write_text('import colab_ext_loader\\n', encoding='utf-8')\n"
+        "    return {'changed': True, 'pth': str(p)}\n",
+        encoding="utf-8",
+    )
+
+    fake_cli_root = tmp_path / "uv" / "tools" / "google-colab-cli"
+    site_dir = fake_cli_root / "Lib" / "site-packages"
+    (site_dir / "colab_cli").mkdir(parents=True)
+    fake_py = fake_cli_root / "Scripts" / "python.exe"
+    fake_py.parent.mkdir(parents=True)
+    fake_py.write_text("", encoding="utf-8")
+
+    monkeypatch.setattr(Path, "home", staticmethod(lambda: fake_home))
+    monkeypatch.setattr(env_setup, "resolve_colab_uv_python", lambda: str(fake_py))
+
+    res = env_setup.ensure_colab_ext(allow_download=False)
+    assert res["ok"] is True
+    assert res["wired"] is True
+    assert (site_dir / "colab_ext.pth").is_file()
+
+    # 2. 验证 /api/env/install-component 路由支持 uv / colab / openssh 并拒绝未知组件
+    client = TestClient(app)
+    with patch("backend.server.install_manager.start_component_task", return_value={"started": True, "component": "uv", "message": "ok"}) as m_comp:
+        r_ok = client.post("/api/env/install-component", json={"component": "uv"})
+        assert r_ok.status_code == 200
+        assert r_ok.json()["data"]["component"] == "uv"
+        m_comp.assert_called_once_with(component="uv", method="auto", upgrade=True)
+
+    r_bad = client.post("/api/env/install-component", json={"component": "unknown"})
+    assert r_bad.status_code == 422
+
+    # 3. 验证前端页面移除下方按钮栏并按依赖顺序渲染卡片内操作按钮
+    html = (PROJECT_ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    js = (PROJECT_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
+    assert "btn-install-cli" not in html
+    assert "install-method" not in html
+    assert "btn-gen-ssh-key" not in html
+    assert "install-log-output" in html
+
+    idx_uv = js.index("1. uv 包管理器")
+    idx_cli = js.index("2. google-colab-cli")
+    idx_ssh = js.index("3. Windows OpenSSH")
+    idx_key = js.index("4. SSH 公钥")
+    idx_auth = js.index("5. Google 账号授权")
+    idx_wt = js.index("6. Windows Terminal")
+    assert idx_uv < idx_cli < idx_ssh < idx_key < idx_auth < idx_wt
+    assert "installEnvComponent('uv'" in js
+    assert "installEnvComponent('colab'" in js
+    assert "installEnvComponent('openssh'" in js
+    assert "generateSshKeyFromCard(" in js
+    assert "renderEnvChecks(snap.environment)" in js
+    css = (PROJECT_ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
+    assert "justify-content: flex-end;" in css
+
+
+def test_account_consistency_filters_default_and_unauthed_shells(tmp_path: Path, monkeypatch):
+    # 1. 无邮箱 default 即便 keyring 残留旧 token 也必须被过滤，不自动加上 default 账号
+    sample_keyring_default = (
+        "* default        | email: -                          | colab: ok (keyring)           | drive: missing            | sessions: 0\n"
+        "  zhouyu         | email: -                          | colab: missing (oauth2)       | drive: missing            | sessions: 0\n"
+    )
+    with patch("backend.colab_bridge._run_colab", return_value=(0, sample_keyring_default, "")):
+        items = colab_bridge.list_accounts()
+        assert len(items) == 1
+        assert items[0]["name"] == "zhouyu"
+
+    # 2. 离线环境检测同样忽略无邮箱 default 与未授权空壳账号（zhouyu），避免环境卡片误显示“已配置”
+    monkeypatch.setattr(env_setup, "COLAB_CONFIG_ROOT", tmp_path)
+    (tmp_path / "accounts.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "active": "default",
+                "accounts": {
+                    "default": {"email": None, "user_id": None, "auth_provider": "oauth2", "adc_credentials_file": None},
+                    "zhouyu": {"email": None, "user_id": None, "auth_provider": "oauth2", "adc_credentials_file": None},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok, _ = env_setup._check_accounts_offline()
+    assert ok is False
+
+    # 3. 当账号具备真实邮箱授权后，离线检测返回 True 且摘要指向该账号
+    (tmp_path / "accounts.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "active": "zhouyu",
+                "accounts": {
+                    "default": {"email": None, "user_id": None, "auth_provider": "oauth2", "adc_credentials_file": None},
+                    "zhouyu": {"email": "zhouyu@example.com", "user_id": "u123", "auth_provider": "oauth2", "adc_credentials_file": None},
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    ok2, summary2 = env_setup._check_accounts_offline()
+    assert ok2 is True
+    assert "zhouyu@example.com" in summary2
+
+
+def test_launch_account_login_uses_url_only_and_browser_open(monkeypatch):
+    import base64
+    import os
+    import subprocess
+
+    monkeypatch.setattr(env_setup, "resolve_colab_exe", lambda: r"C:\fake\colab.exe")
+    monkeypatch.setattr(env_setup, "ensure_colab_ext", lambda colab_exe=None, allow_download=True: {"ok": True, "wired": True})
+    monkeypatch.setattr(env_setup.shutil, "which", lambda name: None)
+
+    captured = {}
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        return object()
+
+    with patch("backend.env_setup.subprocess.Popen", side_effect=fake_popen):
+        res = env_setup.launch_account_login_terminal("zhouyu", is_new=True)
+
+    assert res["launched"] is True
+    cmd = captured["cmd"]
+    enc_idx = cmd.index("-EncodedCommand") + 1
+    content = base64.b64decode(cmd[enc_idx]).decode("utf-16-le")
+    assert "--url-only" in content
+    assert "Start-Process $authUrl" in content
+    assert "--code $code --with-drive" in content
+
+    # 用本机 PowerShell AST 解析器真实验证脚本零语法错误
+    check_ps = (
+        "$b64 = [Environment]::GetEnvironmentVariable('TEST_PS_B64');"
+        "$src = [Text.Encoding]::Unicode.GetString([Convert]::FromBase64String($b64));"
+        "$tokens = $null; $errs = $null;"
+        "[void][System.Management.Automation.Language.Parser]::ParseInput($src, [ref]$tokens, [ref]$errs);"
+        "if ($errs.Count -gt 0) { $errs | ForEach-Object { Write-Error $_.Message }; exit 1 }"
+    )
+    proc = subprocess.run(
+        ["powershell", "-NoProfile", "-Command", check_ps],
+        env={**os.environ, "TEST_PS_B64": cmd[enc_idx]},
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"PowerShell 语法校验失败: {proc.stderr}"
+
+
+def test_frontend_optimistic_updates_and_env_auth_sync():
+    js = (PROJECT_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
+    assert "function syncEnvAuthCardFromAccounts(" in js
+    assert "function refreshOverviewBackground(" in js
+
+    for fn_sig in [
+        "async function removeAccount(",
+        "async function switchAccount(",
+        "async function stopForward(",
+        "async function actionStopRuntime(",
+        "async function toggleKeepalive(",
+    ]:
+        start = js.index(fn_sig)
+        snippet = js[start : start + 1600]
+        assert "await refreshOverview(" not in snippet, f"{fn_sig} 不应阻塞等待全局刷新"
+        assert "refreshOverviewBackground(" in snippet, f"{fn_sig} 应触发后台静默校准"
+
