@@ -33,6 +33,26 @@ COLAB_EXT_ARCHIVE_URL = "https://github.com/deluxebear/colab-ext/archive/refs/he
 
 _STATIC_LOCK = threading.Lock()
 _STATIC_CACHE: dict[str, Any] | None = None
+_ACCOUNT_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+
+
+def _ps_single_quote(val: str) -> str:
+    """将文本安全包装为 PowerShell 单引号字面量，禁止 $() 与反引号展开。"""
+    return "'" + str(val).replace("'", "''") + "'"
+
+
+def _resolve_system_python_cmd() -> list[str] | None:
+    """解析可用于 `pip install` 的真实 Python 解释器（兼容 PyInstaller 单文件冻结环境）。"""
+    if not getattr(sys, "frozen", False):
+        return [sys.executable]
+    for name in ("python", "python3"):
+        exe = shutil.which(name)
+        if exe:
+            return [exe]
+    py_launcher = shutil.which("py")
+    if py_launcher:
+        return [py_launcher, "-3"]
+    return None
 
 
 def clear_env_cache() -> None:
@@ -60,12 +80,20 @@ def _run_quick(cmd: list[str], timeout: int = 12) -> tuple[int, str, str]:
         return -1, "", str(exc)
 
 
+def _py_site_sort_key(path: Path) -> tuple[int, ...]:
+    """按真实 Python 版本号元组排序 lib/pythonX.Y 目录，避免 python3.9 排在 python3.11 前。"""
+    m = re.search(r"python(\d+)(?:\.(\d+))?", str(path).lower())
+    if not m:
+        return (0, 0)
+    return (int(m.group(1)), int(m.group(2) or 0))
+
+
 def _resolve_colab_site_packages(colab_exe: str | None = None) -> Path | None:
     """定位实际安装有 `colab_cli` 包的 site-packages 目录（优先 uv 工具隔离环境）。"""
     uv_py = resolve_colab_uv_python()
     if uv_py:
         tool_root = Path(uv_py).parent.parent
-        cands = [tool_root / "Lib" / "site-packages", *sorted(tool_root.glob("lib/python*/site-packages"), reverse=True)]
+        cands = [tool_root / "Lib" / "site-packages", *sorted(tool_root.glob("lib/python*/site-packages"), key=_py_site_sort_key, reverse=True)]
         for sp in cands:
             if (sp / "colab_cli").is_dir() or list(sp.glob("google_colab_cli-*.dist-info")):
                 return sp
@@ -77,7 +105,7 @@ def _resolve_colab_site_packages(colab_exe: str | None = None) -> Path | None:
         exe_path = Path(colab_exe)
         # 检查 Scripts/bin 同级环境下的 site-packages
         tool_root = exe_path.parent.parent
-        cands = [tool_root / "Lib" / "site-packages", *sorted(tool_root.glob("lib/python*/site-packages"), reverse=True)]
+        cands = [tool_root / "Lib" / "site-packages", *sorted(tool_root.glob("lib/python*/site-packages"), key=_py_site_sort_key, reverse=True)]
         for sp in cands:
             if (sp / "colab_cli").is_dir():
                 return sp
@@ -112,7 +140,7 @@ def _download_colab_ext(ext_dir: Path, log_cb: Callable[[str], None] | None = No
                 continue
             if rel == "colab_ext_loader.py" or rel.startswith("colab_ext/"):
                 target = (ext_dir / rel).resolve()
-                if not str(target).startswith(str(ext_dir.resolve())):
+                if not target.is_relative_to(ext_dir.resolve()):
                     continue
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with zf.open(member) as src, open(target, "wb") as dst:
@@ -471,18 +499,24 @@ class InstallTaskManager:
                 try:
                     self._append("正在请求管理员权限启用 Windows 可选功能 OpenSSH.Client~~~~0.0.1.0（请在弹出的 UAC 窗口中确认）...")
                     ps_inner = (
-                        f"Start-Transcript -Path '{temp_log}' -Force | Out-Null; "
+                        f"Start-Transcript -Path {_ps_single_quote(temp_log)} -Force | Out-Null; "
                         "try { "
                         "$cap = Add-WindowsCapability -Online -Name OpenSSH.Client~~~~0.0.1.0; "
                         "Write-Output ('RestartNeeded=' + $cap.RestartNeeded) "
                         "} finally { Stop-Transcript | Out-Null }"
+                    )
+                    # 内层脚本改走 -EncodedCommand，彻底避免外层双引号将 $cap 提前展开为空
+                    inner_encoded = _encode_ps_command(ps_inner)
+                    outer_cmd = (
+                        "Start-Process powershell -Verb RunAs -Wait -ArgumentList "
+                        f"'-NoProfile','-ExecutionPolicy','Bypass','-EncodedCommand','{inner_encoded}'"
                     )
                     rc = self._stream_cmd(
                         [
                             "powershell",
                             "-NoProfile",
                             "-Command",
-                            f"Start-Process powershell -Verb RunAs -Wait -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-Command',\"{ps_inner}\"",
+                            outer_cmd,
                         ],
                         "启用 Windows OpenSSH 客户端",
                     )
@@ -514,7 +548,7 @@ class InstallTaskManager:
                 self.status = "error"
                 self.running = False
 
-    def _stream_cmd(self, cmd: list[str], title: str) -> int:
+    def _stream_cmd(self, cmd: list[str], title: str, timeout: int = 300) -> int:
         self._append(f"执行: {title}")
         self._append(f"$ {' '.join(cmd)}")
         env = build_subprocess_env()
@@ -529,12 +563,46 @@ class InstallTaskManager:
             creationflags=CREATE_NO_WINDOW,
             bufsize=1,
         )
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            s = line.rstrip()
-            if s:
-                self._append(s)
-        return proc.wait()
+        timed_out = threading.Event()
+
+        def _watchdog() -> None:
+            timed_out.set()
+            if os.name == "nt" and getattr(proc, "pid", None):
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        capture_output=True,
+                        timeout=8,
+                        creationflags=CREATE_NO_WINDOW,
+                    )
+                except Exception:
+                    pass
+            try:
+                if proc.poll() is None:
+                    proc.kill()
+            except Exception:
+                pass
+
+        timer = threading.Timer(max(10, int(timeout)), _watchdog)
+        timer.daemon = True
+        timer.start()
+        try:
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                s = line.rstrip()
+                if s:
+                    self._append(s)
+            rc = proc.wait()
+        finally:
+            timer.cancel()
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
+        if timed_out.is_set():
+            raise TimeoutError(f"{title} 超时（>{timeout}s），已中止子进程")
+        return rc
 
     def _worker_colab(self, method: str, upgrade: bool) -> None:
         try:
@@ -568,15 +636,21 @@ class InstallTaskManager:
                     else:
                         raise RuntimeError(f"uv tool install 退出码 {rc}")
                 else:
+                    py_cmd = _resolve_system_python_cmd()
+                    if not py_cmd:
+                        raise RuntimeError("未检测到系统 Python 解释器且 uv 安装失败，请先安装 uv 或 Python 后重试。")
                     rc = self._stream_cmd(
-                        [sys.executable, "-m", "pip", "install", "--user", "--upgrade", "google-colab-cli", "socksio"],
+                        [*py_cmd, "-m", "pip", "install", "--user", "--upgrade", "google-colab-cli", "socksio"],
                         "使用 pip 安装/升级 google-colab-cli",
                     )
                     if rc != 0:
                         raise RuntimeError(f"pip install 退出码 {rc}")
             else:
+                py_cmd = _resolve_system_python_cmd()
+                if not py_cmd:
+                    raise RuntimeError("当前便携版环境未检测到系统 Python，请改用 uv 方式或先安装 Python。")
                 rc = self._stream_cmd(
-                    [sys.executable, "-m", "pip", "install", "--user", "--upgrade", "google-colab-cli", "socksio"],
+                    [*py_cmd, "-m", "pip", "install", "--user", "--upgrade", "google-colab-cli", "socksio"],
                     "使用 pip 安装/升级 google-colab-cli",
                 )
                 if rc != 0:
@@ -645,23 +719,27 @@ def launch_account_login_terminal(account_name: str | None = None, is_new: bool 
             "检测到当前 google-colab-cli 尚未挂载 colab-ext 多账号扩展，请先在「CLI 检测与安装」中重新执行一键安装。"
         )
     sub = "add" if is_new else "login"
-    safe_name = (account_name or "").strip().replace('"', "").replace("'", "")
-    if safe_name:
+    raw_name = (account_name or "").strip()
+    if raw_name and not _ACCOUNT_NAME_RE.match(raw_name):
+        raise ValueError("账号别名仅支持字母、数字、下划线、点号与连字符（a-zA-Z0-9_.-）")
+    ps_colab = _ps_single_quote(colab_exe)
+    if raw_name:
+        ps_name = _ps_single_quote(raw_name)
         if is_new:
             url_step = (
-                f'$urlOut = & "{colab_exe}" account add "{safe_name}" --url-only 2>&1\n'
-                f'if ($LASTEXITCODE -ne 0) {{\n'
-                f'  $urlOut = & "{colab_exe}" account login "{safe_name}" --url-only 2>&1\n'
-                f'}}\n'
+                f"$urlOut = & {ps_colab} account add {ps_name} --url-only 2>&1\n"
+                "if ($LASTEXITCODE -ne 0) {\n"
+                f"  $urlOut = & {ps_colab} account login {ps_name} --url-only 2>&1\n"
+                "}\n"
             )
         else:
-            url_step = f'$urlOut = & "{colab_exe}" account login "{safe_name}" --url-only 2>&1\n'
-        login_cmd = f'& "{colab_exe}" account login "{safe_name}" --code $code --with-drive'
-        fallback_cmd = f'& "{colab_exe}" account {sub} "{safe_name}" --with-drive'
+            url_step = f"$urlOut = & {ps_colab} account login {ps_name} --url-only 2>&1\n"
+        login_cmd = f"& {ps_colab} account login {ps_name} --code $code --with-drive"
+        fallback_cmd = f"& {ps_colab} account {sub} {ps_name} --with-drive"
     else:
-        url_step = f'$urlOut = & "{colab_exe}" account {sub} --url-only 2>&1\n'
-        login_cmd = f'& "{colab_exe}" account login --code $code --with-drive'
-        fallback_cmd = f'& "{colab_exe}" account {sub} --with-drive'
+        url_step = f"$urlOut = & {ps_colab} account {sub} --url-only 2>&1\n"
+        login_cmd = f"& {ps_colab} account login --code $code --with-drive"
+        fallback_cmd = f"& {ps_colab} account {sub} --with-drive"
 
     ps_script = (
         f'Write-Host "正在生成 Google OAuth 授权链接..." -ForegroundColor Cyan\n'

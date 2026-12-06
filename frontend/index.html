@@ -16,7 +16,7 @@
       }
     })();
   </script>
-  <link rel="stylesheet" href="/static/styles.css?v=20" />
+  <link rel="stylesheet" href="/static/styles.css?v=24" />
 </head>
 <body>
   <!-- ==================== SVG 图标库（Lucide 风格） ==================== -->
@@ -146,6 +146,18 @@
           <button id="btn-banner-goto-accounts" class="btn btn-primary btn-sm" onclick="handleMissingAccountAction()">前往账号授权 →</button>
         </div>
 
+        <!-- 后端查询部分异常提示条（overview.errors） -->
+        <div id="overview-errors-banner" class="banner hidden">
+          <div class="banner-body">
+            <svg class="ic"><use href="#i-alert"/></svg>
+            <div>
+              <strong>部分云端状态查询异常</strong>
+              <span id="overview-errors-text"></span>
+            </div>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" onclick="refreshOverview(true, false)">重试刷新</button>
+        </div>
+
         <!-- ==================== TAB 1: 运行时管理 ==================== -->
         <section id="tab-runtimes" class="tab-panel active">
           <div class="page-header">
@@ -222,7 +234,7 @@
           <div class="page-header">
             <div>
               <h1>控制台与一键指令</h1>
-              <p class="muted">支持在目标运行时执行 Bash 命令或 Python 脚本（具备 35 秒超时防卡死保护），可自由管理并调用一键指令库。</p>
+              <p class="muted">支持在目标运行时实时流式执行 Bash 命令或 Python 脚本（支持长耗时输出、断线无损重连与随时停止），可自由管理并调用一键指令库。</p>
             </div>
           </div>
 
@@ -249,12 +261,27 @@
                   <span class="muted">点击填充到编辑器 · 悬停可编辑 / 删除</span>
                 </div>
                 <div class="btn-group">
-                  <button id="btn-preset-new" class="btn btn-xs btn-primary"><svg class="ic"><use href="#i-plus"/></svg>新建</button>
-                  <button id="btn-preset-import" class="btn btn-xs btn-secondary"><svg class="ic"><use href="#i-download"/></svg>导入</button>
+                  <button id="btn-local-script-open" class="btn btn-xs btn-primary"><svg class="ic"><use href="#i-file"/></svg>导入本地脚本</button>
+                  <button id="btn-preset-new" class="btn btn-xs btn-secondary"><svg class="ic"><use href="#i-plus"/></svg>新建</button>
+                  <button id="btn-preset-import" class="btn btn-xs btn-secondary"><svg class="ic"><use href="#i-download"/></svg>导入 JSON</button>
                   <button id="btn-preset-export" class="btn btn-xs btn-secondary"><svg class="ic"><use href="#i-upload"/></svg>导出</button>
                 </div>
               </div>
               <div class="preset-bar" id="preset-buttons"></div>
+            </div>
+
+            <!-- 本地脚本已绑定状态条 -->
+            <div id="console-local-script-bar" class="local-script-bar hidden">
+              <div class="local-script-bar-info">
+                <span class="badge badge-ok">本地脚本</span>
+                <strong id="console-ls-name"></strong>
+                <span id="console-ls-companion" class="meta-tag hidden"></span>
+                <span id="console-ls-args-summary" class="muted" style="font-size: 12px;"></span>
+              </div>
+              <div class="btn-group">
+                <button id="btn-console-ls-config" type="button" class="btn btn-xs btn-secondary"><svg class="ic"><use href="#i-sliders"/></svg>配置参数</button>
+                <button id="btn-console-ls-unbind" type="button" class="btn btn-xs btn-ghost"><svg class="ic"><use href="#i-x"/></svg>解除绑定</button>
+              </div>
             </div>
 
             <div class="form-group" style="margin-top: 14px;">
@@ -267,6 +294,7 @@
 
             <div class="action-bar">
               <button id="btn-exec-sync" class="btn btn-primary" disabled title="正在同步登录与运行时状态..."><svg class="ic"><use href="#i-play"/></svg>安全执行 <span class="kbd">Ctrl+↵</span></button>
+              <button id="btn-exec-stop" class="btn btn-danger hidden" type="button"><svg class="ic"><use href="#i-stop"/></svg>停止执行</button>
             </div>
 
             <!-- 自动探测到的 Cloudflare 隧道地址 -->
@@ -278,6 +306,7 @@
               <div class="btn-group">
                 <button id="btn-open-detected-tunnel" class="btn btn-sm btn-secondary"><svg class="ic"><use href="#i-external"/></svg>浏览器打开</button>
                 <button id="btn-copy-detected-tunnel" class="btn btn-sm btn-secondary"><svg class="ic"><use href="#i-copy"/></svg>复制</button>
+                <button id="btn-close-detected-tunnel" class="btn btn-sm btn-secondary btn-icon" type="button" title="关闭提示"><svg class="ic"><use href="#i-x"/></svg></button>
               </div>
             </div>
 
@@ -552,6 +581,88 @@
     </div>
   </div>
 
+  <!-- 弹窗：导入本地脚本（.sh + 配套 .py）及参数可视化配置 -->
+  <div id="modal-local-script" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-head">
+        <div>
+          <h3 id="ls-modal-title">导入本地脚本并配置参数</h3>
+          <p class="muted">自动识别 .sh 关联的本地 .py 并解析支持的参数，执行时通过现有通道实时同步到远端运行（不占 SSH 连接、无需挂载云盘）。</p>
+        </div>
+        <button class="btn btn-ghost btn-icon btn-sm modal-close" onclick="closeModals()" title="关闭 (Esc)"><svg class="ic"><use href="#i-x"/></svg></button>
+      </div>
+      <input id="ls-edit-id" type="hidden" />
+
+      <div class="ls-scroll-body">
+        <div class="form-group">
+          <div class="editor-label-row">
+            <span class="field-label">快速选择发现的本地脚本（dist / 项目目录）</span>
+            <button id="btn-ls-rediscover" type="button" class="btn btn-xs btn-ghost"><svg class="ic"><use href="#i-refresh"/></svg>重新扫描</button>
+          </div>
+          <div id="ls-discovered-list" class="ls-discover-list">
+            <span class="muted" style="font-size: 12px;">正在扫描本地脚本...</span>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="ls-script-path">主脚本路径（.sh 或 .py）</label>
+          <div class="ls-path-row">
+            <input id="ls-script-path" type="text" placeholder="例如 D:\MyProject\colab-manager\dist\start_qwen4_l4_strata.sh" />
+            <button id="btn-ls-browse-main" type="button" class="btn btn-sm btn-secondary">浏览...</button>
+            <button id="btn-ls-inspect" type="button" class="btn btn-sm btn-secondary"><svg class="ic"><use href="#i-search"/></svg>解析参数</button>
+          </div>
+        </div>
+
+        <div id="ls-companion-group" class="form-group">
+          <label for="ls-companion-path">配套 Python 脚本（.sh 调用 .py 时自动识别并同步至远端）</label>
+          <div class="ls-path-row">
+            <input id="ls-companion-path" type="text" placeholder="自动识别同目录 .py（可手动指定或留空）" />
+            <button id="btn-ls-browse-py" type="button" class="btn btn-sm btn-secondary">浏览 .py...</button>
+            <button id="btn-ls-clear-py" type="button" class="btn btn-sm btn-ghost">清空</button>
+          </div>
+        </div>
+
+        <div class="form-row">
+          <div class="form-group">
+            <label for="ls-preset-name">指令名称</label>
+            <input id="ls-preset-name" type="text" placeholder="例如：start_qwen4_l4_strata" />
+          </div>
+          <div class="form-group">
+            <label for="ls-preset-desc">说明备注（可选）</label>
+            <input id="ls-preset-desc" type="text" placeholder="自动读取脚本说明或手动填写" />
+          </div>
+        </div>
+
+        <div class="form-group">
+          <div class="editor-label-row">
+            <span class="field-label">脚本运行参数配置</span>
+            <span id="ls-param-count-badge" class="badge">未解析</span>
+          </div>
+          <div id="ls-params-container" class="ls-params-list">
+            <div class="empty-state" style="padding: 18px;">选择或输入本地脚本路径后，将自动列出所有可勾选/选择的参数（如 --model、--ctx、--tunnel）。</div>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label for="ls-extra-args">附加自定义参数（可选）</label>
+          <input id="ls-extra-args" type="text" placeholder="例如 --custom-flag value" />
+        </div>
+
+        <div class="form-group" style="margin-bottom: 0;">
+          <span class="field-label">执行命令预览</span>
+          <pre id="ls-cmd-preview" class="ls-preview-box">请先选择本地脚本</pre>
+        </div>
+      </div>
+
+      <div class="modal-actions">
+        <button type="button" class="btn btn-secondary" onclick="closeModals()">取消</button>
+        <button id="btn-ls-apply-only" type="button" class="btn btn-secondary">仅加载到控制台</button>
+        <button id="btn-ls-save-preset" type="button" class="btn btn-primary"><svg class="ic"><use href="#i-save"/></svg>保存到指令库</button>
+        <button id="btn-ls-save-and-run" type="button" class="btn btn-primary"><svg class="ic"><use href="#i-play"/></svg>保存并立即执行</button>
+      </div>
+    </div>
+  </div>
+
   <!-- 弹窗：新建 / 编辑一键指令 -->
   <div id="modal-preset" class="modal hidden">
     <div class="modal-card" style="width: 580px;">
@@ -681,6 +792,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=20"></script>
+  <script src="/static/app.js?v=24"></script>
 </body>
 </html>

@@ -7,9 +7,13 @@ import json
 import os
 import shutil
 import sys
+import tempfile
+import threading
 import uuid
 from pathlib import Path
 from typing import Any
+
+_CONFIG_LOCK = threading.RLock()
 
 
 def _resolve_runtime_roots() -> tuple[Path, Path]:
@@ -102,6 +106,11 @@ def _normalize_preset(item: dict[str, Any]) -> dict[str, Any]:
     lang = str(item.get("language") or "bash").lower()
     if lang not in ("bash", "python"):
         lang = "bash"
+    src_type = str(item.get("source_type") or "inline").strip().lower()
+    if src_type not in ("inline", "local_script"):
+        src_type = "inline"
+    raw_args = item.get("script_args")
+    script_args = dict(raw_args) if isinstance(raw_args, dict) else {}
     return {
         "id": str(item.get("id") or f"preset_{uuid.uuid4().hex[:8]}"),
         "name": str(item.get("name") or "未命名指令").strip(),
@@ -110,139 +119,178 @@ def _normalize_preset(item: dict[str, Any]) -> dict[str, Any]:
         "command": str(item.get("command") or ""),
         "log_path": str(item.get("log_path") or "/tmp/colab_task.log").strip() or "/tmp/colab_task.log",
         "mount_drive_first": bool(item.get("mount_drive_first", False)),
+        "source_type": src_type,
+        "local_script_path": str(item.get("local_script_path") or "").strip(),
+        "companion_py_path": str(item.get("companion_py_path") or "").strip(),
+        "script_args": script_args,
+        "extra_args": str(item.get("extra_args") or "").strip(),
     }
+
+
+def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    """使用同目录临时文件 + os.replace 原子写入配置，防止并发读写或崩溃导致文件截断。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    content = json.dumps(payload, ensure_ascii=False, indent=2)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(content)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
 
 
 def load_config() -> dict[str, Any]:
     """加载应用配置，缺失字段自动用默认值补齐，并清理旧版 ComfyUI 残留字段。"""
-    cfg = dict(DEFAULT_CONFIG)
-    if CONFIG_PATH.exists():
-        try:
-            saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
-            if isinstance(saved, dict):
-                for key in DEFAULT_CONFIG:
-                    if key in saved:
-                        cfg[key] = saved[key]
-        except Exception:
-            pass
-    if cfg.get("theme") not in ("dark", "light"):
-        cfg["theme"] = "light"
-    if cfg.get("close_action") not in ("ask", "tray", "exit"):
-        cfg["close_action"] = "ask"
-    auth_idx = str(cfg.get("browser_authuser") or "").strip()
-    cfg["browser_authuser"] = auth_idx if auth_idx.isdigit() else ""
-    raw_presets = cfg.get("preset_scripts")
-    if isinstance(raw_presets, list):
-        cfg["preset_scripts"] = [_normalize_preset(p) for p in raw_presets if isinstance(p, dict)]
-    else:
-        cfg["preset_scripts"] = [dict(p) for p in DEFAULT_PRESET_SCRIPTS]
-    raw_fw = cfg.get("forward_presets")
-    if isinstance(raw_fw, list):
-        norm_fw = [_normalize_forward_preset(p) for p in raw_fw if isinstance(p, dict)]
-        cfg["forward_presets"] = [p for p in norm_fw if p is not None]
-    else:
-        cfg["forward_presets"] = [dict(p) for p in DEFAULT_FORWARD_PRESETS]
-    return cfg
+    with _CONFIG_LOCK:
+        cfg = dict(DEFAULT_CONFIG)
+        if CONFIG_PATH.exists():
+            try:
+                saved = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+                if isinstance(saved, dict):
+                    for key in DEFAULT_CONFIG:
+                        if key in saved:
+                            cfg[key] = saved[key]
+            except Exception:
+                pass
+        if cfg.get("theme") not in ("dark", "light"):
+            cfg["theme"] = "light"
+        if cfg.get("close_action") not in ("ask", "tray", "exit"):
+            cfg["close_action"] = "ask"
+        auth_idx = str(cfg.get("browser_authuser") or "").strip()
+        cfg["browser_authuser"] = auth_idx if auth_idx.isdigit() else ""
+        raw_presets = cfg.get("preset_scripts")
+        if isinstance(raw_presets, list):
+            cfg["preset_scripts"] = [_normalize_preset(p) for p in raw_presets if isinstance(p, dict)]
+        else:
+            cfg["preset_scripts"] = [dict(p) for p in DEFAULT_PRESET_SCRIPTS]
+        raw_fw = cfg.get("forward_presets")
+        if isinstance(raw_fw, list):
+            norm_fw = [_normalize_forward_preset(p) for p in raw_fw if isinstance(p, dict)]
+            cfg["forward_presets"] = [p for p in norm_fw if p is not None]
+        else:
+            cfg["forward_presets"] = [dict(p) for p in DEFAULT_FORWARD_PRESETS]
+        return cfg
 
 
 def save_config(updates: dict[str, Any]) -> dict[str, Any]:
-    """合并更新并持久化保存到 config.json。"""
-    cfg = load_config()
-    for key, val in updates.items():
-        if key in DEFAULT_CONFIG:
-            cfg[key] = val
-    if cfg.get("theme") not in ("dark", "light"):
-        cfg["theme"] = "light"
-    if cfg.get("close_action") not in ("ask", "tray", "exit"):
-        cfg["close_action"] = "ask"
-    auth_idx = str(cfg.get("browser_authuser") or "").strip()
-    cfg["browser_authuser"] = auth_idx if auth_idx.isdigit() else ""
-    if isinstance(cfg.get("preset_scripts"), list):
-        cfg["preset_scripts"] = [_normalize_preset(p) for p in cfg["preset_scripts"] if isinstance(p, dict)]
-    if isinstance(cfg.get("forward_presets"), list):
-        norm_fw = [_normalize_forward_preset(p) for p in cfg["forward_presets"] if isinstance(p, dict)]
-        cfg["forward_presets"] = [p for p in norm_fw if p is not None]
-    CONFIG_PATH.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
-    return cfg
+    """合并更新并持久化保存到 config.json（线程安全 + 原子写入）。"""
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        for key, val in updates.items():
+            if key in DEFAULT_CONFIG:
+                cfg[key] = val
+        if cfg.get("theme") not in ("dark", "light"):
+            cfg["theme"] = "light"
+        if cfg.get("close_action") not in ("ask", "tray", "exit"):
+            cfg["close_action"] = "ask"
+        auth_idx = str(cfg.get("browser_authuser") or "").strip()
+        cfg["browser_authuser"] = auth_idx if auth_idx.isdigit() else ""
+        if isinstance(cfg.get("preset_scripts"), list):
+            cfg["preset_scripts"] = [_normalize_preset(p) for p in cfg["preset_scripts"] if isinstance(p, dict)]
+        if isinstance(cfg.get("forward_presets"), list):
+            norm_fw = [_normalize_forward_preset(p) for p in cfg["forward_presets"] if isinstance(p, dict)]
+            cfg["forward_presets"] = [p for p in norm_fw if p is not None]
+        _atomic_write_json(CONFIG_PATH, cfg)
+        return cfg
 
 
 def upsert_forward_preset(preset: dict[str, Any]) -> list[dict[str, Any]]:
     """新增或更新一条常用端口转发配置并保存。"""
     norm = _normalize_forward_preset(preset, strict=True)
     assert norm is not None
-    cfg = load_config()
-    items: list[dict[str, Any]] = list(cfg["forward_presets"])
-    replaced = False
-    for idx, old in enumerate(items):
-        if old.get("id") == norm["id"]:
-            items[idx] = norm
-            replaced = True
-            break
-    if not replaced:
-        items.append(norm)
-    save_config({"forward_presets": items})
-    return items
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        items: list[dict[str, Any]] = list(cfg["forward_presets"])
+        replaced = False
+        for idx, old in enumerate(items):
+            if old.get("id") == norm["id"]:
+                items[idx] = norm
+                replaced = True
+                break
+        if not replaced:
+            items.append(norm)
+        save_config({"forward_presets": items})
+        return items
 
 
 def delete_forward_preset(preset_id: str) -> list[dict[str, Any]]:
     """删除指定 ID 的常用端口转发配置。"""
-    cfg = load_config()
-    items = [p for p in cfg["forward_presets"] if p.get("id") != preset_id]
-    save_config({"forward_presets": items})
-    return items
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        items = [p for p in cfg["forward_presets"] if p.get("id") != preset_id]
+        save_config({"forward_presets": items})
+        return items
 
 
 def upsert_preset(preset: dict[str, Any]) -> list[dict[str, Any]]:
     """新增或更新一条一键指令并保存。"""
-    cfg = load_config()
     norm = _normalize_preset(preset)
     if not norm["name"]:
         raise ValueError("指令名称不能为空")
-    if not norm["command"].strip():
+    if norm["source_type"] == "local_script":
+        if not norm["local_script_path"]:
+            raise ValueError("本地脚本路径不能为空")
+        if not norm["command"].strip():
+            norm["command"] = Path(norm["local_script_path"]).name
+    elif not norm["command"].strip():
         raise ValueError("指令内容不能为空")
 
-    presets: list[dict[str, Any]] = list(cfg["preset_scripts"])
-    replaced = False
-    for idx, old in enumerate(presets):
-        if old.get("id") == norm["id"]:
-            presets[idx] = norm
-            replaced = True
-            break
-    if not replaced:
-        presets.append(norm)
-    save_config({"preset_scripts": presets})
-    return presets
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        presets: list[dict[str, Any]] = list(cfg["preset_scripts"])
+        replaced = False
+        for idx, old in enumerate(presets):
+            if old.get("id") == norm["id"]:
+                presets[idx] = norm
+                replaced = True
+                break
+        if not replaced:
+            presets.append(norm)
+        save_config({"preset_scripts": presets})
+        return presets
 
 
 def delete_preset(preset_id: str) -> list[dict[str, Any]]:
     """删除指定 ID 的一键指令。"""
-    cfg = load_config()
-    presets = [p for p in cfg["preset_scripts"] if p.get("id") != preset_id]
-    save_config({"preset_scripts": presets})
-    return presets
+    with _CONFIG_LOCK:
+        cfg = load_config()
+        presets = [p for p in cfg["preset_scripts"] if p.get("id") != preset_id]
+        save_config({"preset_scripts": presets})
+        return presets
 
 
 def import_presets(items: list[dict[str, Any]], mode: str = "merge") -> list[dict[str, Any]]:
     """批量导入一键指令（merge 追加/按 id 更新，replace 全量替换）。"""
-    cleaned = [_normalize_preset(x) for x in items if isinstance(x, dict) and str(x.get("command") or "").strip()]
+    cleaned = [
+        _normalize_preset(x)
+        for x in items
+        if isinstance(x, dict)
+        and (str(x.get("command") or "").strip() or str(x.get("local_script_path") or "").strip())
+    ]
     if not cleaned:
         raise ValueError("未在导入数据中找到有效的指令条目（需包含 command 字段）")
 
-    if mode == "replace":
-        save_config({"preset_scripts": cleaned})
-        return cleaned
+    with _CONFIG_LOCK:
+        if mode == "replace":
+            save_config({"preset_scripts": cleaned})
+            return cleaned
 
-    cfg = load_config()
-    current: list[dict[str, Any]] = list(cfg["preset_scripts"])
-    by_id = {p["id"]: i for i, p in enumerate(current)}
-    for item in cleaned:
-        if item["id"] in by_id:
-            current[by_id[item["id"]]] = item
-        else:
-            by_id[item["id"]] = len(current)
-            current.append(item)
-    save_config({"preset_scripts": current})
-    return current
+        cfg = load_config()
+        current: list[dict[str, Any]] = list(cfg["preset_scripts"])
+        by_id = {p["id"]: i for i, p in enumerate(current)}
+        for item in cleaned:
+            if item["id"] in by_id:
+                current[by_id[item["id"]]] = item
+            else:
+                by_id[item["id"]] = len(current)
+                current.append(item)
+        save_config({"preset_scripts": current})
+        return current
 
 
 def resolve_colab_exe(cfg: dict[str, Any] | None = None) -> str | None:

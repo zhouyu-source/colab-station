@@ -19,45 +19,52 @@ def install_ssh_compat_patches() -> None:
     2. 劫持 `colab_cli.commands.ssh._proxy_command`，使交互式 `colab ssh`
        派生 OpenSSH `ProxyCommand` 子进程时同样经过本桥接脚本，保持补丁传递。
     """
-    import websocket
-    from colab_cli.commands import ssh as colab_ssh
+    try:
+        import websocket
 
-    orig_connect = websocket.WebSocket.connect
-    if not getattr(orig_connect, "_colab_station_suppress_origin", False):
+        orig_connect = websocket.WebSocket.connect
+        if not getattr(orig_connect, "_colab_station_suppress_origin", False):
 
-        @functools.wraps(orig_connect)
-        def _wrapped_connect(self, url: str, *args, **kwargs):
-            if "/colab/ssh" in str(url):
-                kwargs.setdefault("suppress_origin", True)
-            return orig_connect(self, url, *args, **kwargs)
+            @functools.wraps(orig_connect)
+            def _wrapped_connect(self, url: str, *args, **kwargs):
+                if "/colab/ssh" in str(url):
+                    kwargs.setdefault("suppress_origin", True)
+                return orig_connect(self, url, *args, **kwargs)
 
-        _wrapped_connect._colab_station_suppress_origin = True  # type: ignore[attr-defined]
-        websocket.WebSocket.connect = _wrapped_connect  # type: ignore[method-assign]
+            _wrapped_connect._colab_station_suppress_origin = True  # type: ignore[attr-defined]
+            websocket.WebSocket.connect = _wrapped_connect  # type: ignore[method-assign]
+    except Exception:
+        pass
 
-    orig_proxy_cmd = colab_ssh._proxy_command
-    if not getattr(orig_proxy_cmd, "_colab_station_patched", False):
-        bridge_script = str(Path(__file__).resolve())
+    try:
+        from colab_cli.commands import ssh as colab_ssh
 
-        @functools.wraps(orig_proxy_cmd)
-        def _wrapped_proxy_command(session, identity=None, mode: str = "proxy") -> str:
-            from colab_cli.auth import AuthProvider
-            from colab_cli.common import state
+        orig_proxy_cmd = getattr(colab_ssh, "_proxy_command", None)
+        if callable(orig_proxy_cmd) and not getattr(orig_proxy_cmd, "_colab_station_patched", False):
+            bridge_script = str(Path(__file__).resolve())
 
-            argv = [sys.executable, bridge_script]
-            if state.auth_provider is not AuthProvider.OAUTH2:
-                argv += ["--auth", state.auth_provider.value]
-            if state.config_path:
-                argv += ["--config", os.path.abspath(state.config_path)]
-            argv += ["ssh", "--proxy-mode", "-s", session.name]
-            if identity:
-                argv += ["--identity", identity]
-            argv += ["--colab-internal-mode", mode]
-            if sys.platform == "win32":
-                return subprocess.list2cmdline(argv)
-            return shlex.join(argv)
+            @functools.wraps(orig_proxy_cmd)
+            def _wrapped_proxy_command(session, identity=None, mode: str = "proxy") -> str:
+                from colab_cli.auth import AuthProvider
+                from colab_cli.common import state
 
-        _wrapped_proxy_command._colab_station_patched = True  # type: ignore[attr-defined]
-        colab_ssh._proxy_command = _wrapped_proxy_command
+                argv = [sys.executable, bridge_script]
+                if state.auth_provider is not AuthProvider.OAUTH2:
+                    argv += ["--auth", state.auth_provider.value]
+                if state.config_path:
+                    argv += ["--config", os.path.abspath(state.config_path)]
+                argv += ["ssh", "--proxy-mode", "-s", session.name]
+                if identity:
+                    argv += ["--identity", identity]
+                argv += ["--colab-internal-mode", mode]
+                if sys.platform == "win32":
+                    return subprocess.list2cmdline(argv)
+                return shlex.join(argv)
+
+            _wrapped_proxy_command._colab_station_patched = True  # type: ignore[attr-defined]
+            colab_ssh._proxy_command = _wrapped_proxy_command
+    except Exception:
+        pass
 
 
 def main(argv: list[str] | None = None) -> int:

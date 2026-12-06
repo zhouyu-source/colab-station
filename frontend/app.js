@@ -24,22 +24,42 @@ let globalState = {
   metricsPaused: new Set(),
   runtimeMetrics: {},
   provisionLogHeights: {},
+  busyActions: new Map(),
+  installingComponent: "",
+  activeLocalScript: null,
+  localScriptModal: { info: null, values: {}, editId: "", discovered: [] },
+  installPollErrors: 0,
+  provisionPollErrors: 0,
+  sseReconnectTimer: null,
 };
 
 const AUTO_REFRESH_MS = 60000;
 const METRICS_POLL_MS = 5000;
+const MAX_CONSOLE_CHARS = 300000;
 const LS_AUTO_REFRESH = "colab_station_auto_refresh";
 const LS_LAST_TAB = "colab_station_last_tab";
 
 /* ==================== 基础工具 ==================== */
 
-async function api(path, method = "GET", body = null) {
-  const opts = { method, headers: { "X-Colab-Source": "ui" } };
+async function api(path, method = "GET", body = null, timeoutMs = 90000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  const opts = { method, headers: { "X-Colab-Source": "ui" }, signal: controller.signal };
   if (body !== null) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
   }
-  const resp = await fetch(path, opts);
+  let resp;
+  try {
+    resp = await fetch(path, opts);
+  } catch (err) {
+    if (err && err.name === "AbortError") {
+      throw new Error("本地服务请求超时，请检查后端状态后重试");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) {
     let msg = `请求失败 (${resp.status})`;
@@ -115,32 +135,59 @@ function toast(msg, type = "ok") {
 }
 
 /** 将按钮切换为加载态（首个图标替换为旋转 loader） */
-function setBusy(btn, busy) {
+function setBusy(btn, busy, busyLabel = "") {
   if (!btn) return;
   if (busy) {
     if (btn.dataset.busy === "1") return;
     btn.dataset.busy = "1";
     btn.dataset.html = btn.innerHTML;
     btn.disabled = true;
-    const svg = btn.querySelector("svg.ic");
-    if (svg) svg.outerHTML = icon("loader", "spin");
-    else btn.insertAdjacentHTML("afterbegin", icon("loader", "spin"));
+    btn.classList.add("is-busy");
+    if (busyLabel) {
+      btn.innerHTML = `${icon("loader", "spin")}${escapeHtml(busyLabel)}`;
+    } else {
+      const svg = btn.querySelector("svg.ic");
+      if (svg) svg.outerHTML = icon("loader", "spin");
+      else btn.insertAdjacentHTML("afterbegin", icon("loader", "spin"));
+    }
   } else {
     if (btn.dataset.busy !== "1") return;
     btn.innerHTML = btn.dataset.html || btn.innerHTML;
     btn.disabled = false;
+    btn.classList.remove("is-busy");
     delete btn.dataset.busy;
     delete btn.dataset.html;
   }
 }
 
-async function withBusy(btn, fn) {
-  if (btn && btn.dataset.busy === "1") return undefined;
-  setBusy(btn, true);
+async function withBusy(btn, fn, busyLabel = "") {
+  if (btn && (btn.dataset.busy === "1" || btn.disabled)) return undefined;
+  setBusy(btn, true, busyLabel);
   try {
     return await fn();
   } finally {
     setBusy(btn, false);
+  }
+}
+
+/** 跨 DOM 重绘持久化的异步按钮防重入锁（支持整卡联动锁定） */
+async function withBusyKey(key, btn, fn, busyLabel = "", rerenderCard = false) {
+  if (key && globalState.busyActions.has(key)) return undefined;
+  if (btn && (btn.dataset.busy === "1" || btn.disabled)) return undefined;
+  if (key) globalState.busyActions.set(key, busyLabel || "处理中...");
+  if (rerenderCard && globalState.overview) {
+    renderOverview(globalState.overview);
+  } else {
+    setBusy(btn, true, busyLabel);
+  }
+  try {
+    return await fn();
+  } finally {
+    if (key) globalState.busyActions.delete(key);
+    setBusy(btn, false);
+    if ((rerenderCard || (btn && !document.body.contains(btn))) && globalState.overview) {
+      renderOverview(globalState.overview);
+    }
   }
 }
 
@@ -429,6 +476,15 @@ function connectServerEvents() {
   const es = new EventSource("/api/events");
   globalState.eventSource = es;
 
+  es.onerror = () => {
+    if (es.readyState === EventSource.CLOSED && !globalState.sseReconnectTimer) {
+      globalState.sseReconnectTimer = setTimeout(() => {
+        globalState.sseReconnectTimer = null;
+        if (!document.hidden) connectServerEvents();
+      }, 3000);
+    }
+  };
+
   const parseMsg = (ev) => {
     try {
       return JSON.parse(ev.data);
@@ -623,6 +679,18 @@ function renderOverview(data) {
       syncMissingAccountBannerAction();
     } else {
       accBanner.classList.add("hidden");
+    }
+  }
+  const errBanner = document.getElementById("overview-errors-banner");
+  const errText = document.getElementById("overview-errors-text");
+  const errs = Array.isArray(data.errors) ? data.errors.filter(Boolean) : [];
+  if (errBanner && errText) {
+    if (errs.length) {
+      errText.textContent = errs.join("；");
+      errBanner.classList.remove("hidden");
+    } else {
+      errText.textContent = "";
+      errBanner.classList.add("hidden");
     }
   }
 
@@ -1031,24 +1099,50 @@ function renderRuntimeCard(rt) {
 
   let actionsHtml = "";
   if (rt.adopted && sn) {
+    const sshBusy = globalState.busyActions.get(`ssh:${sn}`);
+    const driveBusy = globalState.busyActions.get(`drive:${sn}`);
+    const kaBusy = globalState.busyActions.get(`keepalive:${sn}`);
+    const resetBusy = globalState.busyActions.get(`reset:${sn}`);
+    const clearBusy = globalState.busyActions.get(`clear:${sn}`);
+    const stopBusy = globalState.busyActions.get(`stop:${sn}`);
+    // 当执行第二排三个维护/危险按钮（重置、清空 /content、销毁）之一时，整卡所有按钮进入加载锁定态
+    const cardLocked = Boolean(resetBusy || clearBusy || stopBusy);
+    const lockAttr = cardLocked ? "disabled" : "";
+    const lockCls = cardLocked ? "is-busy" : "";
+
+    const sshDisabled = cardLocked || Boolean(sshBusy);
+    const driveDisabled = cardLocked || driveState === "unknown" || Boolean(driveBusy);
+    const kaDisabled = cardLocked || Boolean(kaBusy);
+    const resetDisabled = cardLocked;
+    const clearDisabled = cardLocked;
+    const stopDisabled = cardLocked;
+
     actionsHtml = `
-      <button class="btn btn-primary" onclick="actionOpenSsh(${a}, this)">${icon("terminal")}SSH 终端</button>
-      <button class="btn btn-secondary" onclick="jumpToConsole(${a})">${icon("zap")}控制台</button>
-      <span class="divider"></span>
-      <button class="btn ${driveBtnClass}" onclick="toggleMountDrive(${a}, ${jsArg(driveState)}, this)" ${driveState === "unknown" ? "disabled" : ""}>${driveIcon}${driveBtnText}</button>
-      <button class="btn ${kaOn ? "btn-on" : "btn-secondary"}" title="${escapeHtml(kaTitle)}" onclick="toggleKeepalive(${a}, ${kaOn ? "true" : "false"}, this)">${icon("activity")}${escapeHtml(kaBtnText)}</button>
-      <span class="divider"></span>
-      <button class="btn btn-ghost" onclick="openForwardModal(${a})">${icon("plug")}转发端口</button>
-      <span class="spacer"></span>
-      <button class="btn btn-danger" onclick="actionStopRuntime(${a}, this)">${icon("stop")}销毁实例</button>
+      <div class="runtime-actions-row">
+        <button class="btn btn-primary ${sshBusy || cardLocked ? "is-busy" : ""}" onclick="actionOpenSsh(${a}, this)" ${sshDisabled ? "disabled" : ""}>${sshBusy || cardLocked ? icon("loader", "spin") : icon("terminal")}${escapeHtml(sshBusy || "SSH 终端")}</button>
+        <button class="btn btn-secondary ${lockCls}" onclick="jumpToConsole(${a})" ${lockAttr}>${cardLocked ? icon("loader", "spin") : icon("zap")}控制台</button>
+        <span class="divider"></span>
+        <button class="btn ${driveBtnClass} ${driveBusy || cardLocked ? "is-busy" : ""}" onclick="toggleMountDrive(${a}, ${jsArg(driveState)}, this)" ${driveDisabled ? "disabled" : ""}>${driveBusy || cardLocked ? icon("loader", "spin") : driveIcon}${escapeHtml(driveBusy || driveBtnText)}</button>
+        <button class="btn ${kaOn ? "btn-on" : "btn-secondary"} ${kaBusy || cardLocked ? "is-busy" : ""}" title="${escapeHtml(kaTitle)}" onclick="toggleKeepalive(${a}, ${kaOn ? "true" : "false"}, this)" ${kaDisabled ? "disabled" : ""}>${kaBusy || cardLocked ? icon("loader", "spin") : icon("activity")}${escapeHtml(kaBusy || kaBtnText)}</button>
+        <span class="divider"></span>
+        <button class="btn btn-ghost ${lockCls}" onclick="openForwardModal(${a})" ${lockAttr}>${cardLocked ? icon("loader", "spin") : icon("plug")}转发端口</button>
+      </div>
+      <div class="runtime-actions-row runtime-actions-row-danger">
+        <button class="btn btn-secondary ${resetBusy || cardLocked ? "is-busy" : ""}" title="重启全部内核并释放显存/残留进程（保留当前 GPU 实例与文件）" onclick="actionResetRuntime(${a}, this)" ${resetDisabled ? "disabled" : ""}>${resetBusy || cardLocked ? icon("loader", "spin") : icon("refresh")}${escapeHtml(resetBusy || "重置运行时")}</button>
+        <button class="btn btn-secondary ${clearBusy || cardLocked ? "is-busy" : ""}" title="先卸载 Google Drive（若已挂载），再清空 /content 下的本地文件与目录" onclick="actionClearContent(${a}, this)" ${clearDisabled ? "disabled" : ""}>${clearBusy || cardLocked ? icon("loader", "spin") : icon("trash")}${escapeHtml(clearBusy || "清空 /content")}</button>
+        <span class="spacer"></span>
+        <button class="btn btn-danger ${stopBusy || cardLocked ? "is-busy" : ""}" onclick="actionStopRuntime(${a}, this)" ${stopDisabled ? "disabled" : ""}>${stopBusy || cardLocked ? icon("loader", "spin") : icon("stop")}${escapeHtml(stopBusy || "销毁实例")}</button>
+      </div>
     `;
   } else {
     const epArg = jsArg(rt.endpoint || "");
     const hwArg = jsArg(rt.hardware || "");
     actionsHtml = `
-      <div class="runtime-note">${icon("info", "ic-sm")}此为网页端或外部创建的未命名实例，接管后可使用 SSH 终端、负载监视与端口转发。</div>
-      <span class="spacer"></span>
-      <button class="btn btn-primary" onclick="actionAdoptExternal(${epArg}, ${hwArg}, this)">${icon("link")}接管实例</button>
+      <div class="runtime-actions-row">
+        <div class="runtime-note">${icon("info", "ic-sm")}此为网页端或外部创建的未命名实例，接管后可使用 SSH 终端、负载监视与端口转发。</div>
+        <span class="spacer"></span>
+        <button class="btn btn-primary" onclick="actionAdoptExternal(${epArg}, ${hwArg}, this)">${icon("link")}接管实例</button>
+      </div>
     `;
   }
 
@@ -1089,6 +1183,14 @@ function renderEnvChecks(env) {
       : env.colab_path
     : "未找到 colab.exe，安装时将自动集成 colab-ext";
 
+  const installing = globalState.installingComponent || "";
+  const isBusyComp = (comp) => installing === comp;
+  const compBtn = (comp, ok, activeLabel, idleLabel, busyLabel) => {
+    const busy = isBusyComp(comp);
+    const disabled = Boolean(installing);
+    return `<button type="button" class="btn btn-xs ${ok ? "btn-secondary" : "btn-primary"} ${busy ? "is-busy" : ""}" data-env-comp="${comp}" onclick="installEnvComponent('${comp}', this)" ${disabled ? "disabled" : ""}>${busy ? icon("loader", "spin") : icon(ok ? "arrow-up" : "download")}${busy ? busyLabel : ok ? activeLabel : idleLabel}</button>`;
+  };
+
   // 严格按照从底层依赖到上层授权的安装顺序排列
   const cards = [
     {
@@ -1098,7 +1200,7 @@ function renderEnvChecks(env) {
       ok: env.uv_installed,
       badge: env.uv_installed ? "已就绪" : "未安装",
       detail: env.uv_version || "推荐前置安装，用于隔离管理 google-colab-cli",
-      actionHtml: `<button type="button" class="btn btn-xs ${env.uv_installed ? "btn-secondary" : "btn-primary"}" data-env-comp="uv" onclick="installEnvComponent('uv', this)">${icon(env.uv_installed ? "arrow-up" : "download")}${env.uv_installed ? "升级 uv" : "一键安装"}</button>`,
+      actionHtml: compBtn("uv", env.uv_installed, "升级 uv", "一键安装", "安装中..."),
     },
     {
       id: "colab",
@@ -1107,7 +1209,7 @@ function renderEnvChecks(env) {
       ok: Boolean(env.colab_installed && !colabExtMissing),
       badge: env.colab_installed ? `v${env.colab_version || "?"}` : "未安装",
       detail: colabDetail,
-      actionHtml: `<button type="button" class="btn btn-xs ${env.colab_installed && !colabExtMissing ? "btn-secondary" : "btn-primary"}" data-env-comp="colab" onclick="installEnvComponent('colab', this)">${icon(env.colab_installed ? "arrow-up" : "download")}${env.colab_installed ? "安装 / 升级" : "一键安装"}</button>`,
+      actionHtml: compBtn("colab", Boolean(env.colab_installed && !colabExtMissing), "安装 / 升级", "一键安装", "安装中..."),
     },
     {
       id: "openssh",
@@ -1116,7 +1218,7 @@ function renderEnvChecks(env) {
       ok: env.ssh_installed,
       badge: env.ssh_installed ? "已就绪" : "缺失",
       detail: env.ssh_path || "用于交互式 SSH 终端与原生端口转发",
-      actionHtml: `<button type="button" class="btn btn-xs ${env.ssh_installed ? "btn-secondary" : "btn-primary"}" data-env-comp="openssh" onclick="installEnvComponent('openssh', this)">${icon(env.ssh_installed ? "arrow-up" : "download")}${env.ssh_installed ? "安装 / 升级" : "一键安装"}</button>`,
+      actionHtml: compBtn("openssh", env.ssh_installed, "安装 / 升级", "一键安装", "安装中..."),
     },
     {
       id: "sshkey",
@@ -1210,20 +1312,94 @@ function renderPresets() {
   const box = document.getElementById("preset-buttons");
   const list = globalState.presets || [];
   if (!list.length) {
-    box.innerHTML = `<span class="muted">暂无一键指令，点击上方「新建」或「导入」添加。</span>`;
+    box.innerHTML = `<span class="muted">暂无一键指令，点击上方「导入本地脚本」或「新建」添加。</span>`;
     return;
   }
   box.innerHTML = list
     .map((p, idx) => {
+      const isLocal = p.source_type === "local_script";
       const isPy = (p.language || "bash") === "python";
+      const tagHtml = isLocal
+        ? `<span class="lang-tag local">本地</span>`
+        : `<span class="lang-tag ${isPy ? "py" : ""}">${isPy ? "py" : "sh"}</span>`;
+      const editHandler = isLocal ? `openLocalScriptModalFromPreset(${idx})` : `openPresetModal(${idx})`;
       return `
-    <div class="preset-chip" title="${escapeHtml(p.description || p.command)}">
-      <button class="preset-chip-run" onclick="applyPreset(${idx})"><span class="lang-tag ${isPy ? "py" : ""}">${isPy ? "py" : "sh"}</span>${escapeHtml(p.name)}</button>
-      <button class="preset-chip-op" title="编辑指令" onclick="openPresetModal(${idx})">${icon("edit")}</button>
+    <div class="preset-chip" title="${escapeHtml(p.description || p.command || p.local_script_path || "")}">
+      <button class="preset-chip-run" onclick="applyPreset(${idx})">${tagHtml}${escapeHtml(p.name)}</button>
+      <button class="preset-chip-op" title="编辑指令" onclick="${editHandler}">${icon("edit")}</button>
       <button class="preset-chip-op preset-chip-del" title="删除指令" onclick="deletePreset(${jsArg(p.id)}, ${jsArg(p.name)})">${icon("trash")}</button>
     </div>`;
     })
     .join("");
+}
+
+function buildLocalScriptPreview(info, values, extraArgs = "") {
+  if (!info || !info.script_name) return "请先选择本地脚本";
+  const launcher = info.script_type === "python" ? "python3 -u" : "bash";
+  const quoteArg = (v) => {
+    const s = String(v);
+    return /^[A-Za-z0-9_./:=+-]+$/.test(s) ? s : `'${s.replaceAll("'", "'\\''")}'`;
+  };
+  const parts = [launcher, quoteArg(info.script_name)];
+  const params = info.params || [];
+  for (const p of params) {
+    const flag = p.flag;
+    if (!flag || !(flag in (values || {}))) continue;
+    const val = values[flag];
+    if (p.kind === "bool") {
+      const bval = Boolean(val);
+      if (p.action === "store_false") {
+        if (!bval) parts.push(flag);
+      } else if (p.action === "BooleanOptionalAction") {
+        if (bval !== Boolean(p.default)) parts.push(bval ? flag : `--no-${flag.replace(/^--+/, "")}`);
+      } else if (bval) {
+        parts.push(flag);
+      }
+      continue;
+    }
+    const sval = val == null ? "" : String(val).trim();
+    if (!sval) continue;
+    if (!p.required && p.default != null && String(p.default) === sval) continue;
+    parts.push(flag, quoteArg(sval));
+  }
+  const extra = String(extraArgs || "").trim();
+  if (extra) parts.push(extra);
+  return parts.join(" ");
+}
+
+function renderActiveLocalScriptBar() {
+  const bar = document.getElementById("console-local-script-bar");
+  if (!bar) return;
+  const active = globalState.activeLocalScript;
+  if (!active || !active.script_path) {
+    bar.classList.add("hidden");
+    return;
+  }
+  bar.classList.remove("hidden");
+  const nameEl = document.getElementById("console-ls-name");
+  const compEl = document.getElementById("console-ls-companion");
+  const argsEl = document.getElementById("console-ls-args-summary");
+  const mainName = active.script_path.split(/[\\/]/).pop() || active.script_path;
+  if (nameEl) nameEl.textContent = mainName;
+  if (compEl) {
+    if (active.companion_py_path) {
+      const pyName = active.companion_py_path.split(/[\\/]/).pop() || active.companion_py_path;
+      compEl.textContent = `+ ${pyName}`;
+      compEl.classList.remove("hidden");
+    } else {
+      compEl.textContent = "";
+      compEl.classList.add("hidden");
+    }
+  }
+  if (argsEl) {
+    argsEl.textContent = active.preview_cmd || "";
+  }
+}
+
+function clearActiveLocalScript(silent = false) {
+  globalState.activeLocalScript = null;
+  renderActiveLocalScriptBar();
+  if (!silent) toast("已解除本地脚本绑定，当前将直接执行编辑器内容", "info");
 }
 
 function applyPreset(idx) {
@@ -1231,9 +1407,364 @@ function applyPreset(idx) {
   if (!p) return;
   document.getElementById("console-lang").value = p.language || "bash";
   const codeEl = document.getElementById("console-code");
+  if (p.source_type === "local_script" && p.local_script_path) {
+    globalState.activeLocalScript = {
+      preset_id: p.id || "",
+      preset_name: p.name || "",
+      script_path: p.local_script_path,
+      companion_py_path: p.companion_py_path || "",
+      script_args: { ...(p.script_args || {}) },
+      extra_args: p.extra_args || "",
+      preview_cmd: p.command || p.local_script_path,
+    };
+    codeEl.value = p.command || p.local_script_path;
+    renderActiveLocalScriptBar();
+    toast(`已加载本地脚本指令：${p.name}`, "info");
+    return;
+  }
+  clearActiveLocalScript(true);
   codeEl.value = p.command || "";
   codeEl.focus();
   toast(`已填充指令：${p.name}`, "info");
+}
+
+/* ==================== 本地脚本导入与参数配置弹窗 ==================== */
+
+function updateLocalScriptPreview() {
+  const { info, values } = globalState.localScriptModal;
+  const extra = document.getElementById("ls-extra-args")?.value || "";
+  const preview = buildLocalScriptPreview(info, values, extra);
+  const el = document.getElementById("ls-cmd-preview");
+  if (el) el.textContent = preview;
+}
+
+function setLocalScriptParamValue(flag, val) {
+  globalState.localScriptModal.values[flag] = val;
+  renderLocalScriptParams();
+  updateLocalScriptPreview();
+}
+
+function renderLocalScriptParams() {
+  const container = document.getElementById("ls-params-container");
+  const countBadge = document.getElementById("ls-param-count-badge");
+  const { info, values } = globalState.localScriptModal;
+  if (!container) return;
+
+  if (!info) {
+    if (countBadge) countBadge.textContent = "未解析";
+    container.innerHTML = `<div class="empty-state" style="padding: 18px;">选择或输入本地脚本路径后，将自动列出所有可勾选/选择的参数（如 --model、--ctx、--tunnel）。</div>`;
+    return;
+  }
+
+  const params = info.params || [];
+  if (countBadge) countBadge.textContent = params.length ? `${params.length} 个参数` : "无 CLI 参数";
+  if (!params.length) {
+    container.innerHTML = `<div class="empty-state" style="padding: 14px;">未检测到命令行参数，可直接执行或通过下方附加参数补充。</div>`;
+    return;
+  }
+
+  container.innerHTML = params
+    .map((p, idx) => {
+      const flag = p.flag;
+      const curVal = flag in values ? values[flag] : p.default;
+      const helpHtml = p.help ? `<div class="ls-param-help">${escapeHtml(p.help)}</div>` : "";
+      const defLabel = p.default !== null && p.default !== undefined && p.default !== "" ? `默认: ${escapeHtml(String(p.default))}` : "";
+
+      if (p.kind === "bool") {
+        const checked = Boolean(curVal);
+        return `
+          <div class="ls-param-card">
+            <label class="checkbox-inline" style="justify-content: space-between; width: 100%;">
+              <span style="display:flex;align-items:center;gap:8px;">
+                <input type="checkbox" data-ls-flag="${escapeHtml(flag)}" data-ls-kind="bool" ${checked ? "checked" : ""} />
+                <span class="ls-param-flag">${escapeHtml(flag)}</span>
+              </span>
+              <span class="muted" style="font-size:12px;">${checked ? "已启用" : "未启用"}</span>
+            </label>
+            ${helpHtml}
+          </div>`;
+      }
+
+      if (p.kind === "choice" && Array.isArray(p.choices) && p.choices.length) {
+        const curStr = curVal == null ? "" : String(curVal);
+        const btns = p.choices
+          .map((ch) => {
+            const sel = String(ch) === curStr ? "is-selected" : "";
+            return `<button type="button" class="ls-seg-btn ${sel}" onclick="setLocalScriptParamValue(${jsArg(flag)}, ${jsArg(ch)})">${escapeHtml(ch)}</button>`;
+          })
+          .join("");
+        return `
+          <div class="ls-param-card">
+            <div class="ls-param-head">
+              <span class="ls-param-flag">${escapeHtml(flag)}</span>
+              <span class="muted" style="font-size:12px;">${defLabel}</span>
+            </div>
+            ${helpHtml}
+            <div class="ls-param-control">
+              <div class="ls-seg-group">${btns}</div>
+            </div>
+          </div>`;
+      }
+
+      const inputType = p.kind === "int" || p.kind === "float" ? "number" : "text";
+      const valStr = curVal == null ? "" : String(curVal);
+      const suggs = Array.isArray(p.suggestions) ? p.suggestions : [];
+      const suggHtml = suggs.length
+        ? `<div class="ls-sugg-row">${suggs
+            .map((s) => {
+              const sv = String(s.value ?? "");
+              const sl = String(s.label ?? sv);
+              const sel = sv === valStr ? "is-selected" : "";
+              return `<button type="button" class="ls-sugg-chip ${sel}" onclick="setLocalScriptParamValue(${jsArg(flag)}, ${jsArg(sv)})">${escapeHtml(sl)}</button>`;
+            })
+            .join("")}</div>`
+        : "";
+
+      return `
+        <div class="ls-param-card">
+          <div class="ls-param-head">
+            <label class="ls-param-flag" for="ls-param-input-${idx}">${escapeHtml(flag)}</label>
+            <span class="muted" style="font-size:12px;">${defLabel}</span>
+          </div>
+          ${helpHtml}
+          <div class="ls-param-control">
+            <input id="ls-param-input-${idx}" type="${inputType}" data-ls-flag="${escapeHtml(flag)}" data-ls-kind="${escapeHtml(p.kind)}" value="${escapeHtml(valStr)}" placeholder="${escapeHtml(p.default != null ? String(p.default) : "")}" />
+            ${suggHtml}
+          </div>
+        </div>`;
+    })
+    .join("");
+
+  container.querySelectorAll("[data-ls-flag]").forEach((el) => {
+    const flag = el.dataset.lsFlag;
+    const kind = el.dataset.lsKind;
+    if (kind === "bool") {
+      el.addEventListener("change", () => {
+        globalState.localScriptModal.values[flag] = el.checked;
+        const statusSpan = el.closest("label")?.querySelector(".muted");
+        if (statusSpan) statusSpan.textContent = el.checked ? "已启用" : "未启用";
+        updateLocalScriptPreview();
+      });
+    } else {
+      el.addEventListener("input", () => {
+        globalState.localScriptModal.values[flag] = el.value;
+        el.closest(".ls-param-control")?.querySelectorAll(".ls-sugg-chip").forEach((chip) => {
+          chip.classList.toggle("is-selected", chip.textContent === el.value || chip.getAttribute("onclick")?.includes(JSON.stringify(el.value)));
+        });
+        updateLocalScriptPreview();
+      });
+    }
+  });
+}
+
+function renderDiscoveredLocalScripts() {
+  const box = document.getElementById("ls-discovered-list");
+  if (!box) return;
+  const list = globalState.localScriptModal.discovered || [];
+  const curPath = (document.getElementById("ls-script-path")?.value || "").trim().toLowerCase();
+  if (!list.length) {
+    box.innerHTML = `<span class="muted" style="font-size: 12px;">未在 dist / 项目目录发现 .sh 或 .py 脚本，可点击下方「浏览...」从本机任意位置选择。</span>`;
+    return;
+  }
+  box.innerHTML = list
+    .map((item, idx) => {
+      const active = curPath && String(item.script_path || "").toLowerCase() === curPath ? "is-active" : "";
+      const compTag = item.companion_py_name ? ` + ${item.companion_py_name}` : "";
+      const pCount = Number(item.param_count ?? (item.params || []).length);
+      return `<button type="button" class="ls-discover-chip ${active}" onclick="selectDiscoveredLocalScript(${idx})">${icon("file", "ic-sm")}<span>${escapeHtml(item.script_name + compTag)}</span><span class="badge">${pCount} 参数</span></button>`;
+    })
+    .join("");
+}
+
+function selectDiscoveredLocalScript(idx) {
+  const item = (globalState.localScriptModal.discovered || [])[idx];
+  if (!item) return;
+  applyInspectedLocalScript(item, null, true);
+  renderDiscoveredLocalScripts();
+}
+
+function applyInspectedLocalScript(info, overrideValues = null, overwriteName = false) {
+  globalState.localScriptModal.info = info;
+  const values = {};
+  for (const p of info.params || []) {
+    if (overrideValues && p.flag in overrideValues) {
+      values[p.flag] = overrideValues[p.flag];
+    } else {
+      values[p.flag] = p.kind === "bool" ? Boolean(p.default) : p.default ?? "";
+    }
+  }
+  globalState.localScriptModal.values = values;
+
+  const spEl = document.getElementById("ls-script-path");
+  const cpEl = document.getElementById("ls-companion-path");
+  const nameEl = document.getElementById("ls-preset-name");
+  const descEl = document.getElementById("ls-preset-desc");
+  const compGrp = document.getElementById("ls-companion-group");
+
+  if (spEl) spEl.value = info.script_path || "";
+  if (cpEl) cpEl.value = info.companion_py_path || "";
+  if (compGrp) compGrp.classList.toggle("hidden", info.script_type === "python");
+  if (nameEl && (overwriteName || !nameEl.value.trim())) {
+    nameEl.value = info.suggested_name || info.script_name || "";
+  }
+  if (descEl && (overwriteName || !descEl.value.trim()) && info.description) {
+    descEl.value = info.description;
+  }
+  renderLocalScriptParams();
+  updateLocalScriptPreview();
+}
+
+async function loadDiscoveredLocalScripts(autoSelectFirst = false) {
+  try {
+    const items = await api("/api/local-scripts/discover");
+    globalState.localScriptModal.discovered = items || [];
+    renderDiscoveredLocalScripts();
+    if (autoSelectFirst && items && items.length && !document.getElementById("ls-script-path")?.value.trim()) {
+      applyInspectedLocalScript(items[0], null, true);
+      renderDiscoveredLocalScripts();
+    }
+  } catch (err) {
+    const box = document.getElementById("ls-discovered-list");
+    if (box) box.innerHTML = `<span class="muted" style="font-size:12px;">扫描失败: ${escapeHtml(err.message)}</span>`;
+  }
+}
+
+async function inspectLocalScriptInModal(scriptPath, companionPath = "", overrideValues = null, overwriteName = false) {
+  const cleanPath = String(scriptPath || "").trim();
+  if (!cleanPath) return toast("请先选择或输入本地脚本路径", "warn");
+  try {
+    const info = await api("/api/local-scripts/inspect", "POST", {
+      script_path: cleanPath,
+      companion_py_path: String(companionPath || "").trim(),
+    });
+    applyInspectedLocalScript(info, overrideValues, overwriteName);
+    renderDiscoveredLocalScripts();
+  } catch (err) {
+    toast(`解析本地脚本失败: ${err.message}`, "err");
+  }
+}
+
+async function browseLocalScriptPath(kind) {
+  const btn = document.getElementById(kind === "python" ? "btn-ls-browse-py" : "btn-ls-browse-main");
+  await withBusy(btn, async () => {
+    try {
+      const res = await api("/api/local-scripts/browse", "POST", { kind });
+      if (res?.cancelled || !res?.path) return;
+      if (kind === "python") {
+        document.getElementById("ls-companion-path").value = res.path;
+        await inspectLocalScriptInModal(
+          document.getElementById("ls-script-path").value,
+          res.path,
+          globalState.localScriptModal.values,
+          false
+        );
+      } else {
+        document.getElementById("ls-script-path").value = res.path;
+        document.getElementById("ls-companion-path").value = "";
+        await inspectLocalScriptInModal(res.path, "", null, true);
+      }
+    } catch (err) {
+      toast(`打开文件选择框失败: ${err.message}`, "err");
+    }
+  });
+}
+
+async function openLocalScriptModal(opts = {}) {
+  const editPreset = opts.preset || null;
+  const active = opts.active || null;
+
+  globalState.localScriptModal.info = null;
+  globalState.localScriptModal.values = {};
+  globalState.localScriptModal.editId = editPreset?.id || active?.preset_id || "";
+
+  document.getElementById("ls-edit-id").value = globalState.localScriptModal.editId;
+  document.getElementById("ls-modal-title").textContent = editPreset ? "编辑本地脚本指令与参数" : "导入本地脚本并配置参数";
+  document.getElementById("ls-script-path").value = editPreset?.local_script_path || active?.script_path || "";
+  document.getElementById("ls-companion-path").value = editPreset?.companion_py_path || active?.companion_py_path || "";
+  document.getElementById("ls-preset-name").value = editPreset?.name || active?.preset_name || "";
+  document.getElementById("ls-preset-desc").value = editPreset?.description || "";
+  document.getElementById("ls-extra-args").value = editPreset?.extra_args || active?.extra_args || "";
+
+  renderLocalScriptParams();
+  updateLocalScriptPreview();
+  openModal("modal-local-script");
+
+  const initPath = document.getElementById("ls-script-path").value.trim();
+  const initComp = document.getElementById("ls-companion-path").value.trim();
+  const initArgs = editPreset?.script_args || active?.script_args || null;
+
+  await loadDiscoveredLocalScripts(!initPath);
+  if (initPath) {
+    await inspectLocalScriptInModal(initPath, initComp, initArgs, false);
+  }
+}
+
+function openLocalScriptModalFromPreset(idx) {
+  const p = (globalState.presets || [])[idx];
+  if (!p) return;
+  openLocalScriptModal({ preset: p });
+}
+
+async function submitLocalScriptModal({ savePreset = true, applyToConsole = true, runNow = false } = {}) {
+  const sp = (document.getElementById("ls-script-path")?.value || "").trim();
+  const cp = (document.getElementById("ls-companion-path")?.value || "").trim();
+  const extra = (document.getElementById("ls-extra-args")?.value || "").trim();
+  if (!sp) return toast("请先选择本地脚本文件", "warn");
+
+  if (!globalState.localScriptModal.info || globalState.localScriptModal.info.script_path !== sp) {
+    await inspectLocalScriptInModal(sp, cp, globalState.localScriptModal.values, false);
+  }
+  const info = globalState.localScriptModal.info;
+  if (!info) return;
+
+  const preview = buildLocalScriptPreview(info, globalState.localScriptModal.values, extra);
+  const nameVal = (document.getElementById("ls-preset-name")?.value || "").trim() || info.suggested_name || info.script_name;
+  const descVal = (document.getElementById("ls-preset-desc")?.value || "").trim();
+  const editId = (document.getElementById("ls-edit-id")?.value || "").trim();
+
+  let savedId = editId;
+  if (savePreset) {
+    const payload = {
+      id: editId || null,
+      name: nameVal,
+      description: descVal,
+      language: info.script_type === "python" ? "python" : "bash",
+      command: preview,
+      log_path: "/tmp/colab_task.log",
+      mount_drive_first: false,
+      source_type: "local_script",
+      local_script_path: info.script_path,
+      companion_py_path: info.companion_py_path || "",
+      script_args: { ...globalState.localScriptModal.values },
+      extra_args: extra,
+    };
+    const presets = await api("/api/presets", "POST", payload);
+    globalState.presets = presets;
+    renderPresets();
+    const matched = presets.find((x) => x.name === nameVal && x.local_script_path === info.script_path);
+    if (matched) savedId = matched.id;
+    toast(`已保存本地脚本指令：${nameVal}`);
+  }
+
+  if (applyToConsole || runNow) {
+    globalState.activeLocalScript = {
+      preset_id: savedId || "",
+      preset_name: nameVal,
+      script_path: info.script_path,
+      companion_py_path: info.companion_py_path || "",
+      script_args: { ...globalState.localScriptModal.values },
+      extra_args: extra,
+      preview_cmd: preview,
+    };
+    document.getElementById("console-lang").value = info.script_type === "python" ? "python" : "bash";
+    document.getElementById("console-code").value = preview;
+    renderActiveLocalScriptBar();
+  }
+
+  closeModals();
+  if (runNow) {
+    runConsoleSync();
+  }
 }
 
 function openPresetModal(idx = null, fromCurrent = false) {
@@ -1347,38 +1878,20 @@ async function confirmImportPresets() {
 
 /* ==================== 运行时动作 ==================== */
 
-async function actionOpenBrowser(sn, btn) {
-  await withBusy(btn, async () => {
-    try {
-      const res = await api("/api/runtimes/open-browser", "POST", { session_name: sn });
-      const who = res.account_email ? ` (${res.account_email})` : "";
-      toast(`已在浏览器打开 [${sn}] 附着页面${who}`);
-    } catch (err) {
-      toast(`网页直连失败: ${err.message}`, "err");
-    }
-  });
-}
-
-async function actionCopyUrl(sn, btn) {
-  await withBusy(btn, async () => {
-    try {
-      const res = await api("/api/runtimes/url", "POST", { session_name: sn });
-      await copyText(res.url);
-    } catch (err) {
-      toast(`获取直连 URL 失败: ${err.message}`, "err");
-    }
-  });
-}
-
 async function actionOpenSsh(sn, btn) {
-  await withBusy(btn, async () => {
-    try {
-      const res = await api("/api/runtimes/open-ssh", "POST", { session_name: sn });
-      toast(`已通过 ${res.launcher} 打开 [${sn}] SSH 终端`);
-    } catch (err) {
-      toast(`启动 SSH 终端失败: ${err.message}`, "err");
-    }
-  });
+  await withBusyKey(
+    `ssh:${sn}`,
+    btn,
+    async () => {
+      try {
+        const res = await api("/api/runtimes/open-ssh", "POST", { session_name: sn });
+        toast(`已通过 ${res.launcher} 打开 [${sn}] SSH 终端`);
+      } catch (err) {
+        toast(`启动 SSH 终端失败: ${err.message}`, "err");
+      }
+    },
+    "启动中..."
+  );
 }
 
 function buildAdoptSuggestedName(endpoint, hardware) {
@@ -1468,30 +1981,120 @@ async function probeMissingDriveStatus(runtimes) {
 }
 
 async function toggleMountDrive(sn, driveState, btn) {
-  await withBusy(btn, async () => {
-    if (driveState === "on") {
-      toast(`正在为 [${sn}] 卸载 Google Drive...`, "info");
-      try {
-        await api("/api/runtimes/unmount-drive", "POST", { session_name: sn });
-        toast(`[${sn}] 云盘已卸载`);
-        updateCachedDriveState(sn, false);
-      } catch (err) {
-        toast(`卸载云盘失败: ${err.message}`, "err");
+  const busyText = driveState === "on" ? "云盘：卸载中..." : "云盘：挂载中...";
+  await withBusyKey(
+    `drive:${sn}`,
+    btn,
+    async () => {
+      if (driveState === "on") {
+        toast(`正在为 [${sn}] 卸载 Google Drive...`, "info");
+        try {
+          await api("/api/runtimes/unmount-drive", "POST", { session_name: sn });
+          toast(`[${sn}] 云盘已卸载`);
+          updateCachedDriveState(sn, false);
+        } catch (err) {
+          toast(`卸载云盘失败: ${err.message}`, "err");
+        }
+        return;
       }
-      return;
-    }
-    toast(`正在为 [${sn}] 静默挂载 Google Drive...`, "info");
-    try {
-      await api("/api/runtimes/mount-drive", "POST", { session_name: sn });
-      toast(`[${sn}] 云盘挂载成功`);
-      updateCachedDriveState(sn, true);
-    } catch (err) {
-      toast(`挂载云盘失败: ${err.message}`, "err");
-    }
+      toast(`正在为 [${sn}] 静默挂载 Google Drive...`, "info");
+      try {
+        await api("/api/runtimes/mount-drive", "POST", { session_name: sn });
+        toast(`[${sn}] 云盘挂载成功`);
+        updateCachedDriveState(sn, true);
+      } catch (err) {
+        toast(`挂载云盘失败: ${err.message}`, "err");
+      }
+    },
+    busyText
+  );
+}
+
+function isRuntimeCardLocked(sn) {
+  return (
+    globalState.busyActions.has(`reset:${sn}`) ||
+    globalState.busyActions.has(`clear:${sn}`) ||
+    globalState.busyActions.has(`stop:${sn}`)
+  );
+}
+
+async function actionResetRuntime(sn, btn) {
+  if (isRuntimeCardLocked(sn)) return;
+  const ok = await confirmDialog({
+    title: `快速重置运行时 [${sn}]`,
+    message:
+      "确定要快速重置该运行时吗？\n将终止占用 GPU 显存的残留进程并重启全部 Jupyter 内核。\n（保留当前 GPU 实例、/content 文件与 Google Drive 挂载）",
+    okText: "确认重置",
+    danger: true,
   });
+  if (!ok) return;
+  await withBusyKey(
+    `reset:${sn}`,
+    btn,
+    async () => {
+      toast(`正在重置运行时 [${sn}]（释放显存与内核）...`, "info");
+      try {
+        const res = await api("/api/runtimes/reset", "POST", { session_name: sn });
+        const gpuCnt = Array.isArray(res?.killed_gpu_pids) ? res.killed_gpu_pids.length : 0;
+        const bgCnt = Array.isArray(res?.killed_bg_pids) ? res.killed_bg_pids.length : 0;
+        const kCnt = Number(res?.deleted_kernels || 0);
+        const bgPart = bgCnt > 0 ? `、${bgCnt} 个后台服务进程` : "";
+        toast(`[${sn}] 重置完成：清理 ${gpuCnt} 个 GPU 进程${bgPart}，重置 ${kCnt} 个内核`);
+        fetchRuntimeMetrics(sn, true);
+      } catch (err) {
+        toast(`重置运行时失败: ${err.message}`, "err");
+      }
+    },
+    "重置中...",
+    true
+  );
+}
+
+async function actionClearContent(sn, btn) {
+  if (isRuntimeCardLocked(sn)) return;
+  const rt = (globalState.overview?.runtimes || []).find((r) => r.session_name === sn);
+  const driveMounted = rt?.drive_mounted === true;
+  const confirmMsg = driveMounted
+    ? "检测到当前实例已挂载 Google Drive 云盘！\n为防止误删云盘数据，确认后将【先自动卸载云盘】，卸载完成后再永久删除 /content 下的全部本地文件与目录。\n此操作不可撤销，确定继续吗？"
+    : "确定要永久删除 /content 下的全部本地文件与子目录吗？\n（若检测到已挂载 Google Drive 将自动先卸载云盘再清空，确保云盘数据安全）\n此操作不可撤销！";
+  const ok = await confirmDialog({
+    title: `清空 [${sn}] 的 /content 目录`,
+    message: confirmMsg,
+    okText: driveMounted ? "先卸载云盘并清空" : "确认清空",
+    danger: true,
+  });
+  if (!ok) return;
+  await withBusyKey(
+    `clear:${sn}`,
+    btn,
+    async () => {
+      toast(
+        driveMounted
+          ? `正在为 [${sn}] 先卸载 Google Drive，随后清空 /content...`
+          : `正在检查云盘并清空 [${sn}] 的 /content 本地文件...`,
+        "info"
+      );
+      try {
+        const res = await api("/api/runtimes/clear-content", "POST", { session_name: sn });
+        if (res?.unmounted_drive || res?.drive_mounted === false) {
+          updateCachedDriveState(sn, false);
+        }
+        const cnt = Number(res?.removed_count || 0);
+        const freed = Number(res?.freed_mb || 0);
+        const unmTip = res?.unmounted_drive ? "已自动卸载云盘，" : "";
+        toast(`[${sn}] ${unmTip}清空 ${cnt} 项，释放约 ${freed} MB`);
+        fetchRuntimeMetrics(sn, true);
+      } catch (err) {
+        toast(`清空 /content 失败: ${err.message}`, "err");
+      }
+    },
+    driveMounted ? "卸载并清空中..." : "清空中...",
+    true
+  );
 }
 
 async function actionStopRuntime(sn, btn) {
+  if (isRuntimeCardLocked(sn)) return;
   const ok = await confirmDialog({
     title: `销毁实例 [${sn}]`,
     message: "确定要销毁该运行时实例吗？\n未保存到云盘的文件将全部丢失。",
@@ -1500,65 +2103,76 @@ async function actionStopRuntime(sn, btn) {
   });
   if (!ok) return;
   let succeeded = false;
-  await withBusy(btn, async () => {
-    try {
-      const res = await api("/api/runtimes/stop", "POST", { session_name: sn });
-      const closedCount = Array.isArray(res?.closed_forwards) ? res.closed_forwards.length : 0;
-      if (globalState.overview) {
-        globalState.overview.runtimes = (globalState.overview.runtimes || []).filter(
-          (r) => r.session_name !== sn
-        );
-        globalState.overview.forwards = (globalState.overview.forwards || []).filter(
-          (f) => f.session_name !== sn
-        );
-        if (globalState.overview.keepalives && sn in globalState.overview.keepalives) {
-          delete globalState.overview.keepalives[sn];
+  await withBusyKey(
+    `stop:${sn}`,
+    btn,
+    async () => {
+      try {
+        const res = await api("/api/runtimes/stop", "POST", { session_name: sn });
+        const closedCount = Array.isArray(res?.closed_forwards) ? res.closed_forwards.length : 0;
+        if (globalState.overview) {
+          globalState.overview.runtimes = (globalState.overview.runtimes || []).filter(
+            (r) => r.session_name !== sn
+          );
+          globalState.overview.forwards = (globalState.overview.forwards || []).filter(
+            (f) => f.session_name !== sn
+          );
+          if (globalState.overview.keepalives && sn in globalState.overview.keepalives) {
+            delete globalState.overview.keepalives[sn];
+          }
+          renderOverview(globalState.overview);
         }
-        renderOverview(globalState.overview);
+        toast(closedCount > 0 ? `已销毁实例 [${sn}]，并自动关闭 ${closedCount} 条端口转发` : `已销毁实例 [${sn}]`);
+        succeeded = true;
+      } catch (err) {
+        toast(`销毁失败: ${err.message}`, "err");
       }
-      toast(closedCount > 0 ? `已销毁实例 [${sn}]，并自动关闭 ${closedCount} 条端口转发` : `已销毁实例 [${sn}]`);
-      succeeded = true;
-    } catch (err) {
-      toast(`销毁失败: ${err.message}`, "err");
-    }
-  });
+    },
+    "销毁中...",
+    true
+  );
   if (succeeded) refreshOverviewBackground(false);
 }
 
 async function toggleKeepalive(sn, isRunning, btn) {
   let succeeded = false;
-  await withBusy(btn, async () => {
-    try {
-      if (isRunning) {
-        await api("/api/keepalive/stop", "POST", { session_name: sn });
-        if (globalState.overview) {
-          if (globalState.overview.keepalives) delete globalState.overview.keepalives[sn];
-          (globalState.overview.runtimes || []).forEach((r) => {
-            if (r.session_name === sn) r.keepalive = null;
-          });
-          renderOverview(globalState.overview);
+  await withBusyKey(
+    `keepalive:${sn}`,
+    btn,
+    async () => {
+      try {
+        if (isRunning) {
+          await api("/api/keepalive/stop", "POST", { session_name: sn });
+          if (globalState.overview) {
+            if (globalState.overview.keepalives) delete globalState.overview.keepalives[sn];
+            (globalState.overview.runtimes || []).forEach((r) => {
+              if (r.session_name === sn) r.keepalive = null;
+            });
+            renderOverview(globalState.overview);
+          }
+          toast(`已关闭 [${sn}] 后台防休眠心跳`);
+        } else {
+          const res = await api("/api/keepalive/start", "POST", { session_name: sn });
+          if (globalState.overview) {
+            const ka = res && typeof res === "object" && res.session_name
+              ? res
+              : { session_name: sn, running: true, ok_count: 0, last_status: "已启动" };
+            globalState.overview.keepalives = globalState.overview.keepalives || {};
+            globalState.overview.keepalives[sn] = ka;
+            (globalState.overview.runtimes || []).forEach((r) => {
+              if (r.session_name === sn) r.keepalive = ka;
+            });
+            renderOverview(globalState.overview);
+          }
+          toast(`已开启 [${sn}] 后台防休眠心跳`);
         }
-        toast(`已关闭 [${sn}] 后台防休眠心跳`);
-      } else {
-        const res = await api("/api/keepalive/start", "POST", { session_name: sn });
-        if (globalState.overview) {
-          const ka = res && typeof res === "object" && res.session_name
-            ? res
-            : { session_name: sn, running: true, ok_count: 0, last_status: "已启动" };
-          globalState.overview.keepalives = globalState.overview.keepalives || {};
-          globalState.overview.keepalives[sn] = ka;
-          (globalState.overview.runtimes || []).forEach((r) => {
-            if (r.session_name === sn) r.keepalive = ka;
-          });
-          renderOverview(globalState.overview);
-        }
-        toast(`已开启 [${sn}] 后台防休眠心跳`);
+        succeeded = true;
+      } catch (err) {
+        toast(`切换心跳失败: ${err.message}`, "err");
       }
-      succeeded = true;
-    } catch (err) {
-      toast(`切换心跳失败: ${err.message}`, "err");
-    }
-  });
+    },
+    isRunning ? "关闭中..." : "开启中..."
+  );
   if (succeeded) refreshOverviewBackground(false);
 }
 
@@ -1749,20 +2363,20 @@ function getProvisionCardMeta(prov) {
     titleText = `[${sn}] 已就绪 · ${res.hardware || ""} ${res.shape || ""}`;
     actionsHtml = `
       <button class="btn btn-sm btn-primary" onclick="actionOpenSsh(${a}, this)">${icon("terminal")}SSH 终端</button>
-      <button class="btn btn-sm btn-ghost" onclick="dismissProvisionBox(${tidArg})">关闭</button>
+      <button class="btn btn-sm btn-secondary" onclick="dismissProvisionBox(${tidArg}, this)">${icon("x")}关闭</button>
     `;
     progClass = "progress is-ok";
   } else if (prov.status === "cancelled") {
     badgeClass = "badge";
     badgeHtml = "已取消";
     titleText = `已取消申请 [${prov.session_name}]`;
-    actionsHtml = `<button class="btn btn-sm btn-ghost" onclick="dismissProvisionBox(${tidArg})">关闭</button>`;
+    actionsHtml = `<button class="btn btn-sm btn-secondary" onclick="dismissProvisionBox(${tidArg}, this)">${icon("x")}关闭</button>`;
     progClass = "progress";
   } else {
     badgeClass = "badge badge-err";
     badgeHtml = `${icon("x-circle", "ic-sm")}申请失败`;
     titleText = prov.error || `申请 [${prov.session_name}] 失败`;
-    actionsHtml = `<button class="btn btn-sm btn-ghost" onclick="dismissProvisionBox(${tidArg})">关闭</button>`;
+    actionsHtml = `<button class="btn btn-sm btn-secondary" onclick="dismissProvisionBox(${tidArg}, this)">${icon("x")}关闭</button>`;
     progClass = "progress is-err";
   }
 
@@ -1880,18 +2494,20 @@ function handleProvisionStateUpdate(prov, source = "ui") {
         toast(`${prefix}运行时 [${t.session_name}] 创建成功！`);
         if (globalState.overview && t.session_name) {
           const existing = globalState.overview.runtimes || [];
+          const res = t.result || {};
           if (!existing.some((r) => r.session_name === t.session_name)) {
             globalState.overview.runtimes = [
               ...existing,
               {
                 session_name: t.session_name,
                 display_name: t.session_name,
-                hardware: t.hardware || t.requested_spec || "GPU",
-                shape: t.shape || "standard",
-                variant: t.variant || "gpu",
-                endpoint: t.endpoint || "正在同步...",
+                hardware: res.hardware || t.hardware || t.requested_spec || "GPU",
+                shape: res.shape || t.shape || "Standard",
+                variant: res.variant || t.variant || "GPU",
+                endpoint: res.endpoint || t.endpoint || "正在同步...",
                 status: "ONLINE",
                 adopted: true,
+                drive_mounted: typeof res.drive_mounted === "boolean" ? res.drive_mounted : null,
                 forwards: [],
                 keepalive: null,
               },
@@ -1918,7 +2534,21 @@ function handleProvisionStateUpdate(prov, source = "ui") {
   }
 }
 
-async function dismissProvisionBox(taskId = "") {
+async function dismissProvisionBox(taskId = "", btn = null) {
+  // 立即局部移除卡片 DOM，不等待网络往返
+  const listEl = document.getElementById("provision-list");
+  if (listEl) {
+    if (taskId) {
+      const card = Array.from(listEl.querySelectorAll(".provision-card")).find(
+        (el) => (el.dataset.taskId || "") === taskId
+      );
+      if (card) card.remove();
+      if (!listEl.querySelector(".provision-card")) listEl.classList.add("hidden");
+    } else {
+      listEl.innerHTML = "";
+      listEl.classList.add("hidden");
+    }
+  }
   try {
     const res = await api("/api/runtimes/provision-dismiss", "POST", taskId ? { task_id: taskId } : {});
     renderProvisionBox(res);
@@ -1939,10 +2569,19 @@ async function cancelProvision(taskId, btn) {
 }
 
 async function pollProvisionStatus() {
+  if (document.hidden) return;
   try {
-    const prov = await api("/api/runtimes/provision-status");
+    const prov = await api("/api/runtimes/provision-status", "GET", null, 15000);
+    globalState.provisionPollErrors = 0;
     handleProvisionStateUpdate(prov, "ui");
-  } catch {}
+  } catch {
+    globalState.provisionPollErrors += 1;
+    if (globalState.provisionPollErrors >= 6 && globalState.provisionPollTimer) {
+      clearInterval(globalState.provisionPollTimer);
+      globalState.provisionPollTimer = null;
+      toast("获取运行时申请状态连续失败，已暂停自动轮询，请点击刷新重试", "err");
+    }
+  }
 }
 
 /* ==================== 控制台执行 ==================== */
@@ -1961,10 +2600,39 @@ function setConsoleStatus(state, text, title = null) {
 
 function setDetectedTunnel(url) {
   const box = document.getElementById("detected-tunnel-box");
-  if (!url) return;
+  if (!url || !box) return;
   globalState.detectedTunnelUrl = url;
   document.getElementById("detected-tunnel-url").textContent = url;
   box.classList.remove("hidden");
+}
+
+function clearDetectedTunnel() {
+  const box = document.getElementById("detected-tunnel-box");
+  globalState.detectedTunnelUrl = null;
+  const urlEl = document.getElementById("detected-tunnel-url");
+  if (urlEl) urlEl.textContent = "";
+  if (box) box.classList.add("hidden");
+}
+
+async function stopConsoleExec() {
+  const sn = globalState.execStreamSession || document.getElementById("console-session-select")?.value || "";
+  if (globalState.execStreamController) {
+    try {
+      globalState.execStreamController.abort();
+    } catch {}
+    globalState.execStreamController = null;
+  }
+  if (!sn) return;
+  try {
+    const res = await api("/api/exec/stop", "POST", { session_name: sn }, 15000);
+    if (res && res.interrupted) {
+      toast("已中断远端执行进程", "info");
+    } else {
+      toast("已断开流式输出（远端未检测到活跃内核可中断）", "warn");
+    }
+  } catch (err) {
+    toast(`发送停止信号失败: ${err.message}`, "err");
+  }
 }
 
 async function runConsoleSync() {
@@ -1973,24 +2641,151 @@ async function runConsoleSync() {
   const sn = document.getElementById("console-session-select").value;
   const code = document.getElementById("console-code").value.trim();
   const language = document.getElementById("console-lang").value;
+  const activeLs = globalState.activeLocalScript;
   if (!sn) return toast("请先选择一个已命名运行时会话", "warn");
-  if (!code) return toast("请输入要执行的命令或代码", "warn");
+  if (!activeLs && !code) return toast("请输入要执行的命令或代码", "warn");
 
   const btn = document.getElementById("btn-exec-sync");
+  const stopBtn = document.getElementById("btn-exec-stop");
   const outEl = document.getElementById("console-output");
+
+  const appendChunk = (text) => {
+    if (!text) return;
+    const nearBottom = outEl.scrollHeight - outEl.scrollTop - outEl.clientHeight < 64;
+    let next = outEl.textContent + text;
+    if (next.length > MAX_CONSOLE_CHARS) {
+      const keepLen = Math.floor(MAX_CONSOLE_CHARS * 0.85);
+      next = `[输出已超过 ${Math.round(MAX_CONSOLE_CHARS / 1000)}K 字符，已自动裁剪早期日志...]\n` + next.slice(-keepLen);
+    }
+    outEl.textContent = next;
+    if (nearBottom) outEl.scrollTop = outEl.scrollHeight;
+  };
+
   await withBusy(btn, async () => {
-    outEl.textContent = `[执行中] 正在向 [${sn}] 投递 ${language} 代码...`;
-    setConsoleStatus("run", "执行中", `${sn} — ${language}`);
+    // 必须在 withBusy 防重入检查通过后再初始化并写入全局 AbortController，防止重复触发覆写正在运行任务的句柄
+    const controller = new AbortController();
+    globalState.execStreamController = controller;
+    globalState.execStreamSession = sn;
+    if (stopBtn) stopBtn.classList.remove("hidden");
+    const runLabel = activeLs ? `本地脚本 (${activeLs.script_path.split(/[\\/]/).pop()})` : language;
+    outEl.textContent = `[连接中] 正在向 [${sn}] 建立流式 ${runLabel} 执行通道...\n`;
+    setConsoleStatus("run", "流式执行中", `${sn} — ${runLabel}`);
+    let receivedAnyChunk = false;
+    let finished = false;
     try {
-      const res = await api("/api/exec", "POST", { session_name: sn, code, language, timeout: 35, retries: 3 });
-      const header = `=== ${res.ok ? "执行成功" : "执行失败"} (耗时 ${res.elapsed_sec}s, 尝试 ${res.attempts} 次) ===\n`;
-      outEl.textContent = header + (res.stdout || "") + (res.stderr ? `\n[STDERR]\n${res.stderr}` : "");
-      outEl.scrollTop = outEl.scrollHeight;
-      setConsoleStatus(res.ok ? "ok" : "err", res.ok ? `成功 · ${res.elapsed_sec}s` : "失败");
-      if (res.detected_tunnel_url) setDetectedTunnel(res.detected_tunnel_url);
+      const reqBody = { session_name: sn, code, language, idle_timeout: 600 };
+      if (activeLs && activeLs.script_path) {
+        reqBody.local_script = {
+          script_path: activeLs.script_path,
+          companion_py_path: activeLs.companion_py_path || "",
+          script_args: activeLs.script_args || {},
+          extra_args: activeLs.extra_args || "",
+        };
+      }
+      const resp = await fetch("/api/exec/stream", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Colab-Source": "ui",
+        },
+        body: JSON.stringify(reqBody),
+        signal: controller.signal,
+      });
+      if (!resp.ok || !resp.body) {
+        const errText = await resp.text().catch(() => "");
+        throw new Error(errText || `HTTP ${resp.status}`);
+      }
+
+      const reader = resp.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+
+      const handleFrame = (rawFrame) => {
+        const lines = rawFrame.split(/\r?\n/);
+        let evType = "message";
+        const dataLines = [];
+        for (const line of lines) {
+          if (line.startsWith("event:")) evType = line.slice(6).trim();
+          else if (line.startsWith("data:")) dataLines.push(line.slice(5).trimStart());
+        }
+        if (!dataLines.length) return;
+        let payload = null;
+        try {
+          payload = JSON.parse(dataLines.join("\n"));
+        } catch {
+          return;
+        }
+        const t = payload.type || evType;
+        if (t === "started") {
+          outEl.textContent = "";
+          return;
+        }
+        if (t === "chunk") {
+          if (!receivedAnyChunk) {
+            receivedAnyChunk = true;
+            if (outEl.textContent.startsWith("[连接中]")) outEl.textContent = "";
+          }
+          if (payload.text) appendChunk(payload.text);
+          if (payload.detected_tunnel_url) setDetectedTunnel(payload.detected_tunnel_url);
+          return;
+        }
+        if (t === "done") {
+          finished = true;
+          if (payload.detected_tunnel_url) setDetectedTunnel(payload.detected_tunnel_url);
+          const sec = payload.elapsed_sec ?? "--";
+          if (payload.cancelled) {
+            appendChunk(`\n=== 已手动停止执行 (耗时 ${sec}s) ===\n`);
+            setConsoleStatus("warn", `已停止 · ${sec}s`);
+          } else if (payload.ok) {
+            appendChunk(`${outEl.textContent && !outEl.textContent.endsWith("\n") ? "\n" : ""}=== 执行成功 (耗时 ${sec}s) ===\n`);
+            setConsoleStatus("ok", `成功 · ${sec}s`);
+          } else {
+            const extraErr = payload.error ? ` · ${payload.error}` : "";
+            appendChunk(`${outEl.textContent && !outEl.textContent.endsWith("\n") ? "\n" : ""}=== 执行失败 (退出码 ${payload.returncode ?? -1}, 耗时 ${sec}s)${extraErr} ===\n`);
+            setConsoleStatus("err", `失败 · rc=${payload.returncode ?? -1}`);
+          }
+          return;
+        }
+        if (t === "error") {
+          finished = true;
+          appendChunk(`\n[错误] ${payload.error || "远端执行失败"}\n`);
+          setConsoleStatus("err", "错误");
+        }
+      };
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        let sepIdx;
+        while ((sepIdx = buf.indexOf("\n\n")) !== -1) {
+          const frame = buf.slice(0, sepIdx);
+          buf = buf.slice(sepIdx + 2);
+          if (frame.trim() && !frame.trim().startsWith(":")) {
+            handleFrame(frame);
+          }
+        }
+      }
+      if (buf.trim() && !buf.trim().startsWith(":")) {
+        handleFrame(buf);
+      }
+      if (!finished) {
+        setConsoleStatus("ok", "已结束");
+      }
     } catch (err) {
-      outEl.textContent = `[错误] ${err.message}`;
-      setConsoleStatus("err", "错误");
+      if (err && err.name === "AbortError") {
+        appendChunk("\n=== 已停止执行 ===\n");
+        setConsoleStatus("warn", "已停止");
+      } else {
+        appendChunk(`\n[错误] ${err.message}\n`);
+        setConsoleStatus("err", "错误");
+      }
+    } finally {
+      if (stopBtn) stopBtn.classList.add("hidden");
+      if (globalState.execStreamController === controller) {
+        globalState.execStreamController = null;
+      }
+      globalState.execStreamSession = "";
     }
   });
 }
@@ -2014,7 +2809,12 @@ async function installEnvComponent(component, btn) {
       return toast(res.message || "已有安装/升级任务正在运行中", "warn");
     }
     toast(res.message, "info");
-    if (btn) setBusy(btn, true);
+    globalState.installingComponent = component;
+    if (globalState.overview?.env) {
+      renderEnvChecks(globalState.overview.env);
+    } else if (btn) {
+      setBusy(btn, true);
+    }
     if (globalState.installPollTimer) clearInterval(globalState.installPollTimer);
     globalState.installPollTimer = setInterval(pollInstallStatus, 1000);
     pollInstallStatus();
@@ -2051,8 +2851,10 @@ async function promptAddAccountFromEnv() {
 }
 
 async function pollInstallStatus() {
+  if (document.hidden) return;
   try {
-    const snap = await api("/api/env/install-status");
+    const snap = await api("/api/env/install-status", "GET", null, 15000);
+    globalState.installPollErrors = 0;
     const logEl = document.getElementById("install-log-output");
     if (logEl) {
       logEl.textContent = (snap.logs || []).join("\n") || "准备中...";
@@ -2061,6 +2863,7 @@ async function pollInstallStatus() {
     if (!snap.running && globalState.installPollTimer) {
       clearInterval(globalState.installPollTimer);
       globalState.installPollTimer = null;
+      globalState.installingComponent = "";
       document.querySelectorAll("[data-env-comp]").forEach((el) => setBusy(el, false));
       const names = { uv: "uv 包管理器", colab: "google-colab-cli", openssh: "Windows OpenSSH" };
       const label = names[snap.component] || "组件";
@@ -2077,10 +2880,23 @@ async function pollInstallStatus() {
         toast(`${label} 安装 / 升级成功！`);
         refreshOverviewBackground(true);
       } else if (snap.status === "error") {
+        if (globalState.overview?.env) renderEnvChecks(globalState.overview.env);
         toast(`${label} 安装失败: ${snap.error}`, "err");
       }
     }
-  } catch {}
+  } catch {
+    globalState.installPollErrors += 1;
+    if (globalState.installPollErrors >= 5) {
+      if (globalState.installPollTimer) {
+        clearInterval(globalState.installPollTimer);
+        globalState.installPollTimer = null;
+      }
+      globalState.installingComponent = "";
+      document.querySelectorAll("[data-env-comp]").forEach((el) => setBusy(el, false));
+      if (globalState.overview?.env) renderEnvChecks(globalState.overview.env);
+      toast("获取安装状态连续失败，已恢复按钮状态，请检查后端服务后重试", "err");
+    }
+  }
 }
 
 async function loadSettingsUI() {
@@ -2846,6 +3662,65 @@ document.addEventListener("DOMContentLoaded", async () => {
     if (succeeded) refreshOverviewBackground(false);
   });
 
+  // 本地脚本导入与参数配置弹窗事件
+  document.getElementById("btn-local-script-open")?.addEventListener("click", () => openLocalScriptModal());
+  document.getElementById("btn-console-ls-config")?.addEventListener("click", () => {
+    if (globalState.activeLocalScript) {
+      openLocalScriptModal({ active: globalState.activeLocalScript });
+    } else {
+      openLocalScriptModal();
+    }
+  });
+  document.getElementById("btn-console-ls-unbind")?.addEventListener("click", () => clearActiveLocalScript(false));
+  document.getElementById("btn-ls-rediscover")?.addEventListener("click", () => loadDiscoveredLocalScripts(false));
+  document.getElementById("btn-ls-browse-main")?.addEventListener("click", () => browseLocalScriptPath("script"));
+  document.getElementById("btn-ls-browse-py")?.addEventListener("click", () => browseLocalScriptPath("python"));
+  document.getElementById("btn-ls-clear-py")?.addEventListener("click", () => {
+    document.getElementById("ls-companion-path").value = "";
+    inspectLocalScriptInModal(
+      document.getElementById("ls-script-path").value,
+      "",
+      null,
+      false
+    );
+  });
+  document.getElementById("btn-ls-inspect")?.addEventListener("click", () =>
+    inspectLocalScriptInModal(
+      document.getElementById("ls-script-path").value,
+      document.getElementById("ls-companion-path").value,
+      null,
+      false
+    )
+  );
+  document.getElementById("ls-extra-args")?.addEventListener("input", updateLocalScriptPreview);
+  document.getElementById("btn-ls-apply-only")?.addEventListener("click", async (e) => {
+    await withBusy(e.currentTarget, async () => {
+      try {
+        await submitLocalScriptModal({ savePreset: false, applyToConsole: true, runNow: false });
+      } catch (err) {
+        toast(`加载失败: ${err.message}`, "err");
+      }
+    });
+  });
+  document.getElementById("btn-ls-save-preset")?.addEventListener("click", async (e) => {
+    await withBusy(e.currentTarget, async () => {
+      try {
+        await submitLocalScriptModal({ savePreset: true, applyToConsole: true, runNow: false });
+      } catch (err) {
+        toast(`保存失败: ${err.message}`, "err");
+      }
+    });
+  });
+  document.getElementById("btn-ls-save-and-run")?.addEventListener("click", async (e) => {
+    await withBusy(e.currentTarget, async () => {
+      try {
+        await submitLocalScriptModal({ savePreset: true, applyToConsole: true, runNow: true });
+      } catch (err) {
+        toast(`执行失败: ${err.message}`, "err");
+      }
+    });
+  });
+
   // 一键指令管理事件
   document.getElementById("btn-preset-new").addEventListener("click", () => openPresetModal(null, false));
   document.getElementById("btn-preset-save-current").addEventListener("click", () => openPresetModal(null, true));
@@ -2865,6 +3740,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // 控制台按钮
   document.getElementById("btn-exec-sync").addEventListener("click", runConsoleSync);
+  document.getElementById("btn-exec-stop")?.addEventListener("click", stopConsoleExec);
   document.getElementById("console-code").addEventListener("keydown", (e) => {
     if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
       e.preventDefault();
@@ -2890,6 +3766,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btn-copy-detected-tunnel").addEventListener("click", () => {
     if (globalState.detectedTunnelUrl) copyText(globalState.detectedTunnelUrl);
   });
+  document.getElementById("btn-close-detected-tunnel")?.addEventListener("click", clearDetectedTunnel);
 
   // 环境向导按钮
   document.getElementById("btn-recheck-env").addEventListener("click", (e) =>

@@ -605,13 +605,21 @@ code {
 
 .runtime-actions {
   display: flex;
-  gap: 8px;
-  flex-wrap: nowrap;
-  align-items: center;
+  flex-direction: column;
+  gap: 10px;
   margin-top: 14px;
   padding-top: 14px;
   border-top: 1px solid var(--border);
-  overflow-x: auto;
+}
+.runtime-actions-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.runtime-actions-row-danger {
+  padding-top: 10px;
+  border-top: 1px dashed var(--border);
 }
 .runtime-actions .btn {
   flex-shrink: 0;
@@ -2278,6 +2286,206 @@ pre.terminal-output.standalone {
 }
 .toast-info::after {
   background: var(--primary);
+}
+
+.btn.is-busy,
+.btn[data-busy="1"] {
+  pointer-events: none;
+  opacity: 0.72;
+  cursor: wait;
+}
+
+.provision-card .runtime-card-top {
+  flex-wrap: nowrap;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.provision-card .runtime-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.provision-card .provision-title-text {
+  word-break: break-word;
+}
+
+.provision-card .provision-actions {
+  flex-shrink: 0;
+  margin-left: auto;
+}
+
+/* =================== 本地脚本导入与参数配置 =================== */
+.preset-chip-run .lang-tag.local {
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  color: var(--accent);
+}
+
+.local-script-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--primary) 8%, var(--surface-2));
+  border: 1px solid color-mix(in srgb, var(--primary) 26%, var(--border));
+}
+.local-script-bar-info {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+
+.modal-card-wide {
+  width: min(720px, calc(100vw - 32px));
+  max-height: calc(100vh - 40px);
+  display: flex;
+  flex-direction: column;
+}
+.ls-scroll-body {
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 4px 8px 4px 4px;
+  margin: -4px -8px -4px -4px;
+  flex: 1 1 auto;
+}
+.ls-discover-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.ls-discover-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12px;
+  cursor: pointer;
+  transition: border-color 0.15s, background 0.15s;
+}
+.ls-discover-chip:hover {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 8%, var(--surface-2));
+}
+.ls-discover-chip.is-active {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 14%, var(--surface-2));
+  color: var(--primary);
+  font-weight: 600;
+}
+.ls-path-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.ls-path-row input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.ls-params-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ls-param-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+}
+.ls-param-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.ls-param-flag {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text);
+}
+.ls-param-help {
+  margin-top: 4px;
+  font-size: 12px;
+  color: var(--muted);
+  line-height: 1.45;
+}
+.ls-param-control {
+  margin-top: 8px;
+}
+.ls-seg-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.ls-seg-btn {
+  padding: 5px 12px;
+  border-radius: 7px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.ls-seg-btn:hover {
+  border-color: var(--primary);
+}
+.ls-seg-btn.is-selected {
+  border-color: var(--primary);
+  background: var(--primary);
+  color: #fff;
+  font-weight: 600;
+}
+.ls-sugg-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 7px;
+}
+.ls-sugg-chip {
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 11.5px;
+  cursor: pointer;
+  transition: all 0.15s;
+}
+.ls-sugg-chip:hover {
+  border-color: var(--primary);
+  color: var(--text);
+}
+.ls-sugg-chip.is-selected {
+  border-color: var(--primary);
+  background: color-mix(in srgb, var(--primary) 14%, transparent);
+  color: var(--primary);
+  font-weight: 600;
+}
+.ls-preview-box {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12px;
+  white-space: pre-wrap;
+  word-break: break-all;
 }
 
 /* =================== 响应式 =================== */

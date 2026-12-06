@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import json
 import queue
 import threading
 import time
@@ -12,11 +13,11 @@ from typing import Any, Callable
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from . import colab_bridge, env_setup, safe_exec
+from . import colab_bridge, env_setup, local_scripts, safe_exec
 from .env_setup import install_manager
 from .events import event_broker
 from .keepalive import keepalive_manager
@@ -33,13 +34,42 @@ from .settings import (
 )
 from .tunnel_manager import tunnel_manager
 
-app = FastAPI(title="Colab Station", version="0.3.0")
+import re
+
+_LOCAL_ORIGIN_RE = re.compile(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", re.I)
+_ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+
+
+def _extract_hostname(host_header: str) -> str:
+    raw = (host_header or "").strip().lower()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[: end + 1] if end != -1 else raw
+    return raw.split(":", 1)[0]
+
+
+app = FastAPI(title="Colab Station", version="0.3.1")
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Content-Type", "X-Colab-Source"],
 )
+
+
+@app.middleware("http")
+async def _local_origin_guard(request: Request, call_next):
+    """防止外部网页通过跨站请求或 DNS Rebinding 操控本地 Colab Station API。"""
+    if request.url.path.startswith("/api/"):
+        host = _extract_hostname(request.headers.get("host", ""))
+        if host and host not in _ALLOWED_HOSTS:
+            return JSONResponse(status_code=403, content={"ok": False, "detail": "拒绝非本机 Host 访问"})
+        origin = (request.headers.get("origin") or "").strip()
+        if origin and not _LOCAL_ORIGIN_RE.match(origin):
+            return JSONResponse(status_code=403, content={"ok": False, "detail": "拒绝非本机 Origin 跨站访问"})
+    return await call_next(request)
 
 
 def _wrap(fn, *args, **kwargs):
@@ -201,12 +231,29 @@ class AdoptRuntimeReq(BaseModel):
     gpu: str | None = None
 
 
+class LocalScriptExecSpec(BaseModel):
+    script_path: str
+    companion_py_path: str = ""
+    script_args: dict[str, Any] = Field(default_factory=dict)
+    extra_args: str = ""
+
+
+class LocalScriptInspectReq(BaseModel):
+    script_path: str
+    companion_py_path: str = ""
+
+
+class LocalScriptBrowseReq(BaseModel):
+    kind: str = Field(default="script", pattern="^(script|python)$")
+
+
 class ExecCodeReq(BaseModel):
     session_name: str
-    code: str
+    code: str = ""
     language: str = Field(default="bash", pattern="^(python|bash)$")
     timeout: int = Field(default=35, ge=5, le=120)
     retries: int = Field(default=3, ge=1, le=5)
+    local_script: LocalScriptExecSpec | None = None
 
 
 class KeepaliveReq(BaseModel):
@@ -217,7 +264,7 @@ class KeepaliveReq(BaseModel):
 class ForwardReq(BaseModel):
     session_name: str
     remote_port: int = Field(default=8188, ge=1, le=65535)
-    local_port: int = Field(default=18188, ge=1, le=65535)
+    local_port: int | None = Field(default=None, ge=1, le=65535)
 
 
 class ForwardPresetUpsertReq(BaseModel):
@@ -236,9 +283,14 @@ class PresetUpsertReq(BaseModel):
     name: str
     description: str = ""
     language: str = Field(default="bash", pattern="^(bash|python)$")
-    command: str
+    command: str = ""
     log_path: str = "/tmp/colab_task.log"
     mount_drive_first: bool = False
+    source_type: str = Field(default="inline", pattern="^(inline|local_script)$")
+    local_script_path: str = ""
+    companion_py_path: str = ""
+    script_args: dict[str, Any] = Field(default_factory=dict)
+    extra_args: str = ""
 
 
 class PresetImportReq(BaseModel):
@@ -303,6 +355,9 @@ def api_account_login(req: AccountLoginReq):
 
 # ---------------- 总览、账号与运行时 ----------------
 
+_OVERVIEW_POOL = concurrent.futures.ThreadPoolExecutor(max_workers=6, thread_name_prefix="overview")
+
+
 @app.get("/api/overview")
 def api_overview(force: bool = False):
     env_info = env_setup.inspect_environment(check_update=False, force=force)
@@ -329,25 +384,24 @@ def api_overview(force: bool = False):
     usage: dict[str, Any] | None = None
     runtimes: list[dict[str, Any]] = []
 
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
-        f_acc = pool.submit(colab_bridge.list_accounts)
-        f_usg = pool.submit(colab_bridge.get_usage)
-        f_rts = pool.submit(colab_bridge.list_runtimes)
+    f_acc = _OVERVIEW_POOL.submit(colab_bridge.list_accounts)
+    f_usg = _OVERVIEW_POOL.submit(colab_bridge.get_usage)
+    f_rts = _OVERVIEW_POOL.submit(colab_bridge.list_runtimes)
 
-        try:
-            accounts = f_acc.result()
-        except Exception as e:
-            errors.append(f"账号列表: {e}")
-        try:
-            usage = f_usg.result()
-        except Exception as e:
-            errors.append(f"用量查询: {e}")
-        rts_ok = False
-        try:
-            runtimes = f_rts.result()
-            rts_ok = True
-        except Exception as e:
-            errors.append(f"运行时列表: {e}")
+    try:
+        accounts = f_acc.result(timeout=30)
+    except Exception as e:
+        errors.append(f"账号列表: {e}")
+    try:
+        usage = f_usg.result(timeout=30)
+    except Exception as e:
+        errors.append(f"用量查询: {e}")
+    rts_ok = False
+    try:
+        runtimes = f_rts.result(timeout=30)
+        rts_ok = True
+    except Exception as e:
+        errors.append(f"运行时列表: {e}")
 
     if rts_ok:
         active_names = {str(rt.get("session_name") or "").strip() for rt in runtimes if rt.get("session_name")}
@@ -363,6 +417,8 @@ def api_overview(force: bool = False):
         sn = rt.get("session_name")
         rt["keepalive"] = ka.get(sn) if sn else None
         rt["forwards"] = [f for f in fw if f["session_name"] == sn] if sn else []
+        if sn and rt.get("adopted"):
+            safe_exec.prewarm_session(sn)
 
     return {
         "ok": True,
@@ -447,8 +503,12 @@ def api_provision_dismiss(req: ProvisionTaskActionReq | None = None):
 def _stop_runtime_and_resources(session_name: str) -> dict[str, Any]:
     keepalive_manager.stop(session_name)
     safe_exec.invalidate_session(session_name)
-    res = colab_bridge.stop_runtime(session_name)
-    closed_ports = tunnel_manager.stop_session_forwards(session_name)
+    closed_ports: list[int] = []
+    try:
+        res = colab_bridge.stop_runtime(session_name)
+    finally:
+        # 无论远端销毁是否报错，均释放本地端口转发与共享 SSH 网关，避免遗留僵尸端口
+        closed_ports = tunnel_manager.stop_session_forwards(session_name)
     if isinstance(res, dict):
         res["closed_forwards"] = closed_ports
     return res
@@ -558,7 +618,148 @@ def api_runtime_metrics(req: SessionActionReq, request: Request):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
-# ---------------- 超时安全执行 ----------------
+@app.post("/api/runtimes/reset")
+def api_reset_runtime(req: SessionActionReq, request: Request):
+    sn = req.session_name.strip()
+    with _ACTIVE_EXEC_LOCK:
+        ev = _ACTIVE_EXEC_CANCELS.get(sn)
+    if ev is not None:
+        ev.set()
+    return _wrap_mut(
+        safe_exec.reset_runtime_soft,
+        req.session_name,
+        source=_req_source(request),
+        action="runtime_reset",
+        message=f"已软重置运行时 [{req.session_name}]",
+        extra={"session_name": req.session_name},
+    )
+
+
+@app.post("/api/runtimes/clear-content")
+def api_clear_content(req: SessionActionReq, request: Request):
+    return _wrap_mut(
+        safe_exec.clear_content_dir,
+        req.session_name,
+        source=_req_source(request),
+        action="runtime_clear_content",
+        message=f"已清空 [{req.session_name}] 的 /content 目录",
+        extra={"session_name": req.session_name},
+    )
+
+
+# ---------------- 超时安全执行与流式日志推送 ----------------
+
+_ACTIVE_EXEC_LOCK = threading.Lock()
+_ACTIVE_EXEC_CANCELS: dict[str, threading.Event] = {}
+
+
+class ExecStreamReq(BaseModel):
+    session_name: str
+    code: str = ""
+    language: str = Field(default="bash", pattern="^(python|bash)$")
+    idle_timeout: int = Field(default=600, ge=30, le=7200)
+    local_script: LocalScriptExecSpec | None = None
+
+
+@app.post("/api/exec/stop")
+def api_exec_stop(req: SessionActionReq):
+    sn = req.session_name.strip()
+    with _ACTIVE_EXEC_LOCK:
+        ev = _ACTIVE_EXEC_CANCELS.get(sn)
+    if ev is not None:
+        ev.set()
+    interrupted = safe_exec.interrupt_exec(sn)
+    return {"ok": True, "data": {"session_name": sn, "interrupted": interrupted}}
+
+
+@app.post("/api/exec/stream")
+async def api_exec_stream(req: ExecStreamReq, request: Request):
+    """流式执行远端 Bash / Python 命令，实时逐行 SSE 推送日志输出，不因长耗时启动脚本而超时。"""
+    sn = req.session_name.strip()
+    cancel_ev = threading.Event()
+    with _ACTIVE_EXEC_LOCK:
+        prev = _ACTIVE_EXEC_CANCELS.get(sn)
+        if prev is not None:
+            prev.set()
+        _ACTIVE_EXEC_CANCELS[sn] = cancel_ev
+
+    out_q: queue.Queue[dict[str, Any] | None] = queue.Queue()
+
+    def _worker() -> None:
+        try:
+            out_q.put({"type": "started", "session_name": sn, "language": req.language})
+            if req.local_script is not None:
+                stream = safe_exec.exec_local_script_stream(
+                    session_name=sn,
+                    local_script_path=req.local_script.script_path,
+                    companion_py_path=req.local_script.companion_py_path,
+                    script_args=req.local_script.script_args,
+                    extra_args=req.local_script.extra_args,
+                    idle_timeout=req.idle_timeout,
+                    cancel_event=cancel_ev,
+                )
+            else:
+                if not req.code.strip():
+                    raise ValueError("执行命令不能为空")
+                stream = safe_exec.exec_stream(
+                    session_name=sn,
+                    code=req.code,
+                    language=req.language,
+                    idle_timeout=req.idle_timeout,
+                    cancel_event=cancel_ev,
+                )
+            for ev in stream:
+                out_q.put(ev)
+        except Exception as exc:
+            out_q.put({"type": "error", "ok": False, "returncode": -1, "error": str(exc)})
+        finally:
+            with _ACTIVE_EXEC_LOCK:
+                if _ACTIVE_EXEC_CANCELS.get(sn) is cancel_ev:
+                    _ACTIVE_EXEC_CANCELS.pop(sn, None)
+            out_q.put(None)
+
+    threading.Thread(target=_worker, daemon=True, name=f"exec-stream-{sn}").start()
+
+    async def _gen():
+        last_ping = time.monotonic()
+        try:
+            while True:
+                if await request.is_disconnected():
+                    cancel_ev.set()
+                    break
+                emitted = False
+                finished = False
+                while True:
+                    try:
+                        item = out_q.get_nowait()
+                    except queue.Empty:
+                        break
+                    if item is None:
+                        finished = True
+                        break
+                    ev_type = str(item.get("type") or "chunk")
+                    yield f"event: {ev_type}\ndata: {json.dumps(item, ensure_ascii=False)}\n\n"
+                    emitted = True
+                if finished:
+                    break
+                now = time.monotonic()
+                if not emitted and now - last_ping >= 15.0:
+                    yield ": ping\n\n"
+                    last_ping = now
+                await asyncio.sleep(0.05)
+        finally:
+            cancel_ev.set()
+
+    return StreamingResponse(
+        _gen(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
 
 @app.post("/api/exec")
 def api_exec(req: ExecCodeReq, request: Request):
@@ -574,13 +775,26 @@ def api_exec(req: ExecCodeReq, request: Request):
             source=src,
         )
     try:
-        res = safe_exec.exec_safe(
-            session_name=req.session_name,
-            code=req.code,
-            language=req.language,
-            timeout=req.timeout,
-            retries=req.retries,
-        )
+        if req.local_script is not None:
+            res = safe_exec.exec_local_script_safe(
+                session_name=req.session_name,
+                local_script_path=req.local_script.script_path,
+                companion_py_path=req.local_script.companion_py_path,
+                script_args=req.local_script.script_args,
+                extra_args=req.local_script.extra_args,
+                timeout=req.timeout,
+                retries=req.retries,
+            )
+        else:
+            if not req.code.strip():
+                raise ValueError("执行命令不能为空")
+            res = safe_exec.exec_safe(
+                session_name=req.session_name,
+                code=req.code,
+                language=req.language,
+                timeout=req.timeout,
+                retries=req.retries,
+            )
         if src != "ui":
             event_broker.publish(
                 "exec_finished",
@@ -630,6 +844,27 @@ def api_import_presets(req: PresetImportReq):
     return _wrap(import_presets, req.items, req.mode)
 
 
+# ---------------- 本地脚本发现、参数解析与文件选择 ----------------
+
+@app.get("/api/local-scripts/discover")
+def api_discover_local_scripts():
+    return _wrap(local_scripts.discover_local_scripts)
+
+
+@app.post("/api/local-scripts/inspect")
+def api_inspect_local_script(req: LocalScriptInspectReq):
+    return _wrap(
+        local_scripts.inspect_local_script,
+        req.script_path,
+        req.companion_py_path or None,
+    )
+
+
+@app.post("/api/local-scripts/browse")
+def api_browse_local_script(req: LocalScriptBrowseReq):
+    return _wrap(local_scripts.browse_local_script_file, req.kind)
+
+
 # ---------------- 防休眠心跳与端口转发 ----------------
 
 @app.post("/api/keepalive/start")
@@ -657,18 +892,37 @@ def api_ka_stop(req: SessionActionReq, request: Request):
     )
 
 
+@app.get("/api/forwards")
+def api_fw_list():
+    return {"ok": True, "data": tunnel_manager.list_forwards()}
+
+
 @app.post("/api/forwards/start")
 def api_fw_start(req: ForwardReq, request: Request):
-    return _wrap_mut(
-        tunnel_manager.start_forward,
-        req.session_name,
-        req.remote_port,
-        req.local_port,
-        source=_req_source(request),
-        action="forward_start",
-        message=f"已建立端口转发 127.0.0.1:{req.local_port} -> {req.session_name}:{req.remote_port}",
-        extra={"session_name": req.session_name, "local_port": req.local_port},
-    )
+    src = _req_source(request)
+    try:
+        res = tunnel_manager.start_forward(
+            req.session_name,
+            req.remote_port,
+            req.local_port,
+        )
+        actual_local = res.get("local_port", req.local_port)
+        rev = _bump_state_revision()
+        event_broker.publish(
+            "state_changed",
+            {
+                "action": "forward_start",
+                "message": f"已建立端口转发 127.0.0.1:{actual_local} -> {req.session_name}:{req.remote_port}",
+                "force_env": False,
+                "state_revision": rev,
+                "session_name": req.session_name,
+                "local_port": actual_local,
+            },
+            source=src,
+        )
+        return {"ok": True, "data": res}
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @app.post("/api/forwards/stop")

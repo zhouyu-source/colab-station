@@ -246,6 +246,9 @@ def _cmd_runtimes(args: argparse.Namespace) -> Any:
                     raise RuntimeError(cur.get("error") or f"运行时申请结束 ({cur.get('status')})")
                 time.sleep(1.0)
 
+        if args.no_wait:
+            raise RuntimeError("独立 CLI 模式 (--standalone) 下不支持 --no-wait（进程退出将中止后台申请），请先启动本地服务或移除 --no-wait。")
+
         mgr = ProvisionTaskManager()
         snap = mgr.start(
             session_name=session_name,
@@ -387,6 +390,17 @@ def _cmd_presets(args: argparse.Namespace) -> Any:
             raise ValueError(f"未找到预设指令: {target}")
         code = chosen.get("command") or ""
         lang = chosen.get("language") or "bash"
+        if chosen.get("mount_drive_first"):
+            if _should_use_server(args):
+                _request_server(
+                    args.server,
+                    "/api/runtimes/mount-drive",
+                    method="POST",
+                    body={"session_name": args.session_name},
+                    timeout=75,
+                )
+            else:
+                colab_bridge.mount_drive(args.session_name)
         if _should_use_server(args):
             return _request_server(
                 args.server,
@@ -434,21 +448,24 @@ def _cmd_forward(args: argparse.Namespace) -> Any:
             while not stop_flag:
                 time.sleep(0.5)
         finally:
-            tm.stop_forward(info["local_port"])
+            # Colab 单实例仅允许一条 SSH 连接，退出时必须连同共享 mux 网关一起释放避免下次 429
+            tm.stop_all()
         return None
 
     if args.forward_cmd == "list":
         return _request_server(args.server, "/api/forwards", method="GET")
     if args.forward_cmd == "start":
+        body: dict[str, Any] = {
+            "session_name": args.session_name,
+            "remote_port": args.remote_port,
+        }
+        if args.local_port is not None:
+            body["local_port"] = args.local_port
         return _request_server(
             args.server,
             "/api/forwards/start",
             method="POST",
-            body={
-                "session_name": args.session_name,
-                "remote_port": args.remote_port,
-                "local_port": args.local_port,
-            },
+            body=body,
         )
     if args.forward_cmd == "stop":
         return _request_server(
@@ -490,6 +507,7 @@ def _cmd_serve(args: argparse.Namespace) -> Any:
     finally:
         keepalive_manager.stop_all()
         tunnel_manager.stop_all()
+        safe_exec.close_all_kernels()
     return None
 
 

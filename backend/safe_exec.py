@@ -130,7 +130,7 @@ def _save_session_kernel_state(
                     continue
                 rec["kernel_id"] = kernel_id
                 rec["session_id"] = session_id
-                path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+                colab_bridge._atomic_write_text(path, json.dumps(data, indent=2))
             except Exception:
                 continue
 
@@ -150,9 +150,22 @@ def _effective_proxy_url() -> str | None:
     return None
 
 
+def _wrap_cwd_init_code(py_code: str) -> str:
+    """首次在内核执行时切换工作目录至 /content；若含 from __future__ 导入则使用 compile+exec 避免 SyntaxError。"""
+    prefix = (
+        "import os as _cs_os\n"
+        "_cs_os.makedirs('/content', exist_ok=True)\n"
+        "_cs_os.chdir('/content')\n"
+    )
+    if re.search(r"^\s*from\s+__future__\s+import\b", py_code, re.M):
+        return f"{prefix}exec(compile({py_code!r}, '<colab_station>', 'exec'), globals())\n"
+    return f"{prefix}{py_code}"
+
+
 @dataclass
 class _KernelChannelEntry:
     session_name: str
+    channel: str = "default"
     lock: threading.Lock = field(default_factory=threading.Lock)
     url: str = ""
     token: str = ""
@@ -179,24 +192,55 @@ class _PersistentKernelPool:
 
     def __init__(self) -> None:
         self._guard = threading.Lock()
-        self._entries: dict[str, _KernelChannelEntry] = {}
+        self._entries: dict[tuple[str, str], _KernelChannelEntry] = {}
         self._http_clients: dict[str, Any] = {}
 
-    def _entry(self, session_name: str) -> _KernelChannelEntry:
+    def _entry(self, session_name: str, channel: str = "default") -> _KernelChannelEntry:
+        key = (session_name, channel or "default")
         with self._guard:
-            ent = self._entries.get(session_name)
+            ent = self._entries.get(key)
             if ent is None:
-                ent = _KernelChannelEntry(session_name=session_name)
-                self._entries[session_name] = ent
+                ent = _KernelChannelEntry(session_name=session_name, channel=key[1])
+                self._entries[key] = ent
             return ent
+
+    def _other_channel_kernel_ids(self, session_name: str, channel: str) -> set[str]:
+        with self._guard:
+            return {
+                str(ent.kernel_id)
+                for (sn, ch), ent in self._entries.items()
+                if sn == session_name and ch != channel and ent.kernel_id
+            }
 
     def invalidate(self, session_name: str) -> None:
         with self._guard:
-            ent = self._entries.get(session_name)
-        if ent is not None:
+            entries = [ent for (sn, _), ent in self._entries.items() if sn == session_name]
+        for ent in entries:
             with ent.lock:
                 ent.close_ws()
                 ent.kernel_id = None
+
+    def prewarm(self, session_name: str, channel: str = "default") -> None:
+        """在后台线程静默预热持久 WS 连接，避免首次点击执行时的冷连接延迟。"""
+        clean = str(session_name or "").strip()
+        if not clean:
+            return
+        ent = self._entry(clean, channel=channel)
+        if ent.ws is not None:
+            return
+
+        def _worker() -> None:
+            if not ent.lock.acquire(blocking=False):
+                return
+            try:
+                if ent.ws is None:
+                    self._connect_ws(ent, force_refresh=False, clear_kernel=False)
+            except Exception:
+                pass
+            finally:
+                ent.lock.release()
+
+        threading.Thread(target=_worker, daemon=True, name=f"prewarm-{clean}-{channel}").start()
 
     def close_all(self) -> None:
         with self._guard:
@@ -221,11 +265,21 @@ class _PersistentKernelPool:
             if hc is None or hc.is_closed:
                 hc = httpx.Client(
                     proxy=proxy_url if proxy_url else None,
-                    timeout=10.0,
+                    timeout=httpx.Timeout(20.0, connect=10.0),
                     trust_env=not bool(proxy_url),
                 )
                 self._http_clients[key] = hc
             return hc
+
+    def _reset_http_client(self, proxy_url: str | None) -> None:
+        key = proxy_url or "__direct__"
+        with self._guard:
+            old = self._http_clients.pop(key, None)
+        if old is not None:
+            try:
+                old.close()
+            except Exception:
+                pass
 
     def _ensure_fresh_session(self, session_name: str, force_refresh: bool = False) -> dict[str, Any]:
         rec = None if force_refresh else _read_session_record(session_name)
@@ -297,56 +351,47 @@ class _PersistentKernelPool:
         r_k.raise_for_status()
         kernels = r_k.json() if isinstance(r_k.json(), list) else []
 
-        attached_ids: set[str] = set()
-        try:
-            r_s = hc.get(f"{base_url}/api/sessions", headers=headers)
-            if r_s.status_code < 400 and isinstance(r_s.json(), list):
-                for item in r_s.json():
-                    kid = (item.get("kernel") or {}).get("id")
-                    if kid:
-                        attached_ids.add(str(kid))
-        except Exception:
-            pass
-
         by_id = {str(k.get("id")): k for k in kernels if k.get("id")}
-        preferred = None if clear_kernel else (ent.kernel_id or rec.get("kernel_id"))
+        sibling_kids = self._other_channel_kernel_ids(ent.session_name, ent.channel)
+        bad_kid = str(ent.kernel_id or (rec.get("kernel_id") if ent.channel == "default" else "") or "") if clear_kernel else ""
+        preferred = None if clear_kernel else (ent.kernel_id or (rec.get("kernel_id") if ent.channel == "default" else None))
         chosen_kid: str | None = None
-        if preferred and str(preferred) in by_id:
-            if by_id[str(preferred)].get("execution_state") != "starting":
+        if preferred and str(preferred) in by_id and str(preferred) not in sibling_kids:
+            # 仅复用明确处于 idle 的内核，绝不连回 busy / starting 的卡死内核
+            if by_id[str(preferred)].get("execution_state") == "idle":
                 chosen_kid = str(preferred)
 
         if not chosen_kid and kernels:
-            unattached_idle = [
-                k for k in kernels
-                if str(k.get("id")) not in attached_ids
-                and k.get("execution_state") == "idle"
-                and str(k.get("id")) != (preferred if clear_kernel else "")
-            ]
             any_idle = [
                 k for k in kernels
-                if k.get("execution_state") == "idle"
-                and str(k.get("id")) != (preferred if clear_kernel else "")
+                if str(k.get("id")) not in sibling_kids
+                and k.get("execution_state") == "idle"
+                and str(k.get("id")) != bad_kid
             ]
-            pool = unattached_idle or any_idle
-            if pool:
-                pool.sort(key=lambda x: str(x.get("last_activity") or ""), reverse=True)
-                chosen_kid = str(pool[0]["id"])
+            if any_idle:
+                any_idle.sort(key=lambda x: str(x.get("last_activity") or ""), reverse=True)
+                chosen_kid = str(any_idle[0]["id"])
 
         if not chosen_kid:
             r_new = hc.post(f"{base_url}/api/kernels", headers=headers, json={"name": "python3"})
             r_new.raise_for_status()
-            chosen_kid = str(r_new.json()["id"])
+            new_info = r_new.json()
+            chosen_kid = str(new_info["id"])
 
+        protected_kids = sibling_kids | {chosen_kid}
+        # 仅清理明确处于 idle 状态的冗余孤立内核，绝不误删网页端或其他任务正在使用的 busy/starting 内核
         orphans = [
             str(k["id"])
             for k in kernels
-            if k.get("id") and str(k["id"]) not in attached_ids and str(k["id"]) != chosen_kid
+            if k.get("id")
+            and str(k["id"]) not in protected_kids
+            and k.get("execution_state") == "idle"
         ]
         if len(orphans) > 2:
             self._cleanup_orphan_kernels_bg(base_url, headers, orphans, proxy_url)
 
         ent.kernel_id = chosen_kid
-        if rec.get("kernel_id") != chosen_kid:
+        if ent.channel == "default" and rec.get("kernel_id") != chosen_kid:
             _save_session_kernel_state(ent.session_name, chosen_kid, None)
         return chosen_kid
 
@@ -415,9 +460,9 @@ class _PersistentKernelPool:
             ws_url,
             additional_headers=headers,
             proxy=proxy_url if proxy_url else True,
-            open_timeout=10,
-            ping_interval=20,
-            ping_timeout=20,
+            open_timeout=15,
+            ping_interval=None,
+            ping_timeout=None,
             close_timeout=3,
             max_size=16 * 1024 * 1024,
         )
@@ -430,15 +475,351 @@ class _PersistentKernelPool:
         ent.ws = ws
         ent.cwd_inited = False
 
+    def interrupt(self, session_name: str, channel: str = "default") -> bool:
+        """向指定会话通道当前运行的内核发送 interrupt 信号（等价 Ctrl+C）。"""
+        ent = self._entry(session_name, channel=channel)
+        kid = ent.kernel_id
+        base_url = ent.url
+        token = ent.token
+        if not kid or not base_url or not token:
+            rec = _read_session_record(session_name)
+            if not rec:
+                return False
+            kid = kid or rec.get("kernel_id")
+            base_url = base_url or str(rec.get("url") or "").rstrip("/")
+            token = token or str(rec.get("token") or "")
+        if not kid or not base_url or not token:
+            return False
+        try:
+            proxy_url = _effective_proxy_url()
+            hc = self._get_http_client(proxy_url)
+            headers = {
+                "X-Colab-Runtime-Proxy-Token": token,
+                "X-Colab-Client-Agent": "colab-cli",
+            }
+            resp = hc.post(f"{base_url}/api/kernels/{kid}/interrupt", headers=headers)
+            return resp.status_code < 400
+        except Exception:
+            return False
+
+    def _reattach_same_kernel(self, ent: _KernelChannelEntry) -> str:
+        """
+        流式执行中途遇到 WS 意外断连（如 Colab 代理 60s 切连接）时，
+        保持相同 kernel_id 与 ws_session_id 无损重连继续接收后续 IOPub 日志。
+        返回: 'reattached' | 'idle' | 'dead'
+        """
+        from websockets.sync.client import connect
+
+        kid = ent.kernel_id
+        if not kid:
+            return "dead"
+        proxy_url = _effective_proxy_url()
+        rec = self._ensure_fresh_session(ent.session_name, force_refresh=False)
+        hc = self._get_http_client(proxy_url)
+
+        def _check_state(r_rec: dict[str, Any]) -> str:
+            b_url = str(r_rec["url"]).rstrip("/")
+            tok = str(r_rec["token"])
+            hdr = {
+                "X-Colab-Runtime-Proxy-Token": tok,
+                "X-Colab-Client-Agent": "colab-cli",
+            }
+            resp = hc.get(f"{b_url}/api/kernels/{kid}", headers=hdr)
+            if resp.status_code in (401, 403):
+                raise PermissionError(f"HTTP {resp.status_code}")
+            if resp.status_code == 404:
+                return "dead"
+            resp.raise_for_status()
+            info = resp.json() if isinstance(resp.json(), dict) else {}
+            return str(info.get("execution_state") or "busy")
+
+        try:
+            k_state = _check_state(rec)
+        except PermissionError:
+            rec = self._ensure_fresh_session(ent.session_name, force_refresh=True)
+            k_state = _check_state(rec)
+
+        if k_state == "dead":
+            ent.close_ws()
+            ent.kernel_id = None
+            return "dead"
+
+        base_url = str(rec["url"]).rstrip("/")
+        token = str(rec["token"])
+        parsed = urlparse(base_url)
+        scheme = "wss" if parsed.scheme == "https" else "ws"
+        qs = urlencode({
+            "session_id": ent.ws_session_id,
+            "token": token,
+            "colab-runtime-proxy-token": token,
+        })
+        ws_url = f"{scheme}://{parsed.netloc}/api/kernels/{kid}/channels?{qs}"
+        headers = {
+            "X-Colab-Runtime-Proxy-Token": token,
+            "X-Colab-Client-Agent": "colab-cli",
+        }
+        ent.close_ws()
+        ent.ws = connect(
+            ws_url,
+            additional_headers=headers,
+            proxy=proxy_url if proxy_url else True,
+            open_timeout=15,
+            ping_interval=None,
+            ping_timeout=None,
+            close_timeout=3,
+            max_size=16 * 1024 * 1024,
+        )
+        ent.url = base_url
+        ent.token = token
+        ent.token_expires_at = _parse_expires_ts(rec.get("token_expires_at"))
+        ent.cwd_inited = True
+        return "idle" if k_state == "idle" else "reattached"
+
+    def execute_stream(
+        self,
+        session_name: str,
+        py_code: str,
+        idle_timeout: int = 600,
+        channel: str = "default",
+        cancel_event: threading.Event | None = None,
+    ):
+        """流式执行 Python 代码并实时逐块产出事件（chunk / done / error），含 20s 轻量保活与断线无损重连。"""
+        ent = self._entry(session_name, channel=channel)
+        t0 = time.time()
+        stream_completed = False
+        sent_execute = False
+        with ent.lock:
+            last_err = ""
+            force_refresh = False
+            clear_kernel = False
+
+            try:
+                for attempt in range(1, 3):
+                    emitted_any = False
+                    try:
+                        self._connect_ws(ent, force_refresh=force_refresh, clear_kernel=clear_kernel)
+                        force_refresh = False
+                        clear_kernel = False
+
+                        code_to_run = py_code if ent.cwd_inited else _wrap_cwd_init_code(py_code)
+
+                        msg_id = str(uuid.uuid4())
+                        req = {
+                            "header": {
+                                "msg_id": msg_id,
+                                "username": "colab",
+                                "session": ent.ws_session_id,
+                                "msg_type": "execute_request",
+                                "version": "5.3",
+                            },
+                            "parent_header": {},
+                            "metadata": {},
+                            "content": {
+                                "code": code_to_run,
+                                "silent": False,
+                                "store_history": False,
+                                "user_expressions": {},
+                                "allow_stdin": False,
+                                "stop_on_error": True,
+                            },
+                            "buffers": [],
+                            "channel": "shell",
+                        }
+                        ent.ws.send(json.dumps(req))
+                        sent_execute = True
+
+                        rc = 0
+                        got_idle = False
+                        got_reply = False
+                        idle_limit = max(30.0, float(idle_timeout))
+                        idle_deadline = time.monotonic() + idle_limit
+                        drain_deadline: float | None = None
+                        last_ping_at = time.monotonic()
+                        reconnects = 0
+                        last_err_text = ""
+                        finished_during_disconnect = False
+
+                        while not (got_idle and got_reply):
+                            if cancel_event is not None and cancel_event.is_set():
+                                self.interrupt(session_name, channel=channel)
+                                ent.close_ws()
+                                stream_completed = True
+                                yield {
+                                    "type": "done",
+                                    "ok": False,
+                                    "returncode": -2,
+                                    "cancelled": True,
+                                    "elapsed_sec": round(time.time() - t0, 2),
+                                    "message": "已手动停止执行",
+                                }
+                                return
+
+                            now_m = time.monotonic()
+                            # 每 20 秒发送一次非阻塞轻量 WS Ping 维持上行活跃，防止 Colab 代理 60s 静默断开
+                            if not got_reply and now_m - last_ping_at >= 20.0:
+                                last_ping_at = now_m
+                                try:
+                                    if ent.ws is not None and hasattr(ent.ws, "ping"):
+                                        ent.ws.ping()
+                                except Exception:
+                                    pass
+
+                            if got_reply:
+                                if drain_deadline is None:
+                                    drain_deadline = now_m + 0.5
+                                left = drain_deadline - now_m
+                                if left <= 0:
+                                    break
+                                recv_t = min(left, 0.5)
+                            else:
+                                left = idle_deadline - now_m
+                                if left <= 0:
+                                    raise TimeoutError(f"远端连续 {int(idle_limit)}s 无新输出超时")
+                                recv_t = min(left, 0.5)
+
+                            try:
+                                raw = ent.ws.recv(timeout=recv_t)
+                            except TimeoutError:
+                                if got_reply:
+                                    break
+                                continue
+                            except Exception as recv_exc:
+                                if got_reply:
+                                    break
+                                if reconnects < 6 and ent.kernel_id:
+                                    reconnects += 1
+                                    try:
+                                        re_state = self._reattach_same_kernel(ent)
+                                        last_ping_at = time.monotonic()
+                                        if re_state == "idle":
+                                            finished_during_disconnect = True
+                                            emitted_any = True
+                                            yield {
+                                                "type": "chunk",
+                                                "stream": "stderr",
+                                                "text": "\n[连接保活] 代理切换期间远端任务已结束，尾部日志或退出码可能缺失，请核验远端状态。\n",
+                                            }
+                                            break
+                                        if re_state == "reattached":
+                                            emitted_any = True
+                                            yield {
+                                                "type": "chunk",
+                                                "stream": "stdout",
+                                                "text": "\n[连接保活] 检测到代理切换，已自动无损重连并继续接收日志...\n",
+                                            }
+                                            continue
+                                    except Exception:
+                                        pass
+                                raise recv_exc
+
+                            msg = json.loads(raw)
+                            if msg.get("parent_header", {}).get("msg_id") != msg_id:
+                                continue
+                            idle_deadline = time.monotonic() + idle_limit
+                            mtype = msg.get("msg_type") or msg.get("header", {}).get("msg_type")
+                            content = msg.get("content") or {}
+
+                            if mtype == "stream":
+                                name = content.get("name") or "stdout"
+                                txt = content.get("text") or ""
+                                if txt:
+                                    emitted_any = True
+                                    yield {"type": "chunk", "stream": name, "text": txt}
+                            elif mtype == "error":
+                                ename = str(content.get("ename") or "Error")
+                                evalue = str(content.get("evalue") or "")
+                                if ename == "SystemExit":
+                                    try:
+                                        rc = int(evalue) if str(evalue).strip("-").isdigit() else 1
+                                    except Exception:
+                                        rc = 1
+                                else:
+                                    rc = 1
+                                    err_line = f"{ename}: {evalue}".strip(": ")
+                                    last_err_text = err_line
+                                    emitted_any = True
+                                    yield {"type": "chunk", "stream": "stderr", "text": err_line + "\n"}
+                            elif mtype == "status" and content.get("execution_state") == "idle":
+                                got_idle = True
+                            elif mtype == "execute_reply":
+                                got_reply = True
+                                if content.get("status") == "error" and rc == 0:
+                                    ename = str(content.get("ename") or "Error")
+                                    evalue = str(content.get("evalue") or "")
+                                    if ename == "SystemExit":
+                                        try:
+                                            rc = int(evalue) if str(evalue).strip("-").isdigit() else 1
+                                        except Exception:
+                                            rc = 1
+                                    else:
+                                        rc = 1
+                                        if not last_err_text:
+                                            err_line = f"{ename}: {evalue}".strip(": ")
+                                            last_err_text = err_line
+                                            emitted_any = True
+                                            yield {"type": "chunk", "stream": "stderr", "text": err_line + "\n"}
+
+                        ent.cwd_inited = True
+                        stream_completed = True
+                        yield {
+                            "type": "done",
+                            "ok": (rc == 0) and (not finished_during_disconnect),
+                            "returncode": -3 if finished_during_disconnect else rc,
+                            "cancelled": False,
+                            "disconnected_while_finishing": finished_during_disconnect,
+                            "elapsed_sec": round(time.time() - t0, 2),
+                            "error": (
+                                "代理切换期间远端任务已结束，无法确认真实退出码"
+                                if finished_during_disconnect
+                                else (last_err_text if rc != 0 else "")
+                            ),
+                        }
+                        return
+
+                    except Exception as exc:
+                        ent.close_ws()
+                        msg = _format_remote_error(str(exc))
+                        last_err = msg
+                        low = msg.lower()
+                        is_timeout = isinstance(exc, TimeoutError) or ("超时" in msg) or ("timeout" in low)
+                        if any(k in low for k in ("401", "403", "forbidden", "unauthorized")):
+                            force_refresh = True
+                        if is_timeout or any(k in low for k in ("404", "not found", "500", "dead", "closed", "1011", "broken")):
+                            clear_kernel = True
+                        # 只有尚未输出任何内容且首次连接失败时才自动重试，避免重复跑启动脚本
+                        if not emitted_any and attempt < 2:
+                            sent_execute = False
+                            time.sleep(0.35)
+                            continue
+                        ent.kernel_id = None
+                        stream_completed = True
+                        yield {
+                            "type": "error",
+                            "ok": False,
+                            "returncode": -1,
+                            "elapsed_sec": round(time.time() - t0, 2),
+                            "error": last_err or "远端执行失败",
+                        }
+                        return
+            finally:
+                # 消费者提前弃用生成器（如 GeneratorExit）时主动中断远端内核并关闭 WS，防止残留任务持续占锁
+                if not stream_completed and sent_execute:
+                    try:
+                        self.interrupt(session_name, channel=channel)
+                    except Exception:
+                        pass
+                    ent.close_ws()
+
     def execute(
         self,
         session_name: str,
         py_code: str,
         timeout: int = 35,
         retries: int = 2,
+        channel: str = "default",
     ) -> tuple[str, str, int, int]:
         """在持久 WebSocket 内核连接上执行 Python 代码，返回 (stdout, stderr, rc, attempts)。"""
-        ent = self._entry(session_name)
+        ent = self._entry(session_name, channel=channel)
         with ent.lock:
             last_err = ""
             force_refresh = False
@@ -451,14 +832,7 @@ class _PersistentKernelPool:
                     force_refresh = False
                     clear_kernel = False
 
-                    code_to_run = py_code
-                    if not ent.cwd_inited:
-                        code_to_run = (
-                            "import os as _cs_os\n"
-                            "_cs_os.makedirs('/content', exist_ok=True)\n"
-                            "_cs_os.chdir('/content')\n"
-                            f"{py_code}"
-                        )
+                    code_to_run = py_code if ent.cwd_inited else _wrap_cwd_init_code(py_code)
 
                     msg_id = str(uuid.uuid4())
                     req = {
@@ -490,12 +864,26 @@ class _PersistentKernelPool:
                     got_idle = False
                     got_reply = False
                     deadline = time.monotonic() + max(1.0, float(timeout))
+                    drain_deadline: float | None = None
 
                     while not (got_idle and got_reply):
-                        left = deadline - time.monotonic()
-                        if left <= 0:
-                            raise TimeoutError(f"远端执行超过 {timeout}s 超时")
-                        raw = ent.ws.recv(timeout=min(left, 5.0 if got_reply or got_idle else left))
+                        now_m = time.monotonic()
+                        if got_reply:
+                            if drain_deadline is None:
+                                drain_deadline = min(deadline, now_m + 0.5)
+                            left = drain_deadline - now_m
+                            if left <= 0:
+                                break
+                        else:
+                            left = deadline - now_m
+                            if left <= 0:
+                                raise TimeoutError(f"远端执行超过 {timeout}s 超时")
+                        try:
+                            raw = ent.ws.recv(timeout=min(left, 5.0 if got_idle else left))
+                        except TimeoutError:
+                            if got_reply:
+                                break
+                            continue
                         msg = json.loads(raw)
                         if msg.get("parent_header", {}).get("msg_id") != msg_id:
                             continue
@@ -544,10 +932,17 @@ class _PersistentKernelPool:
                     msg = _format_remote_error(str(exc))
                     last_err = msg
                     low = msg.lower()
+                    is_timeout = isinstance(exc, TimeoutError) or ("超时" in msg) or ("timeout" in low)
                     if any(k in low for k in ("401", "403", "forbidden", "unauthorized")):
                         force_refresh = True
-                    if any(k in low for k in ("404", "not found", "500", "dead", "closed", "timeout")):
+                    if is_timeout or any(k in low for k in ("404", "not found", "500", "dead", "closed", "1011", "broken")):
                         clear_kernel = True
+                        if attempt >= max_attempts:
+                            ent.kernel_id = None
+                    # 若远端已经产生输出则绝不盲目重跑（避免带副作用命令被重复执行）
+                    had_output = bool(locals().get("stdout_parts") or locals().get("stderr_parts"))
+                    if had_output:
+                        break
                     if attempt < max_attempts:
                         time.sleep(0.35)
 
@@ -560,6 +955,11 @@ kernel_pool = _PersistentKernelPool()
 def invalidate_session(session_name: str) -> None:
     """丢弃指定会话的持久内核缓存（销毁或重置运行时时调用）。"""
     kernel_pool.invalidate(session_name)
+
+
+def prewarm_session(session_name: str) -> None:
+    """后台静默预热指定会话的控制台持久 WS 连接。"""
+    kernel_pool.prewarm(session_name, channel="default")
 
 
 def close_all_kernels() -> None:
@@ -640,12 +1040,218 @@ def _exec_via_colab_cli(
             pass
 
 
+def interrupt_exec(session_name: str, channel: str = "default") -> bool:
+    """中断指定会话当前正在执行的控制台命令。"""
+    return kernel_pool.interrupt(session_name, channel=channel)
+
+
+def _build_bash_stream_payload(code: str) -> str:
+    return (
+        "import os, subprocess, sys\n"
+        "env = os.environ.copy()\n"
+        "env['PYTHONUNBUFFERED'] = '1'\n"
+        f"cmd = {code!r}\n"
+        "p = subprocess.Popen(cmd, shell=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1, errors='replace', env=env)\n"
+        "try:\n"
+        "    for line in iter(p.stdout.readline, ''):\n"
+        "        sys.stdout.write(line)\n"
+        "        sys.stdout.flush()\n"
+        "finally:\n"
+        "    if p.stdout:\n"
+        "        p.stdout.close()\n"
+        "rc = p.wait()\n"
+        "print(f'\\n__COLAB_RC__:{rc}', flush=True)\n"
+    )
+
+
+_BASH_RC_MARKER = "__COLAB_RC__:"
+_BASH_RC_COMPLETE_RE = re.compile(r"(?:^|\n)__COLAB_RC__:(-?\d+)\r?\n\s*$")
+
+
+def _split_partial_rc_tail(text: str) -> tuple[str, str]:
+    """将可能被跨 chunk 截断的 `\\n__COLAB_RC__:<digits>` 尾部暂存，其余部分立即流式输出。"""
+    if not text:
+        return "", ""
+    # 检查末尾是否已出现完整标记前缀但尚未收全退出码及结尾换行
+    idx = text.rfind(_BASH_RC_MARKER)
+    if idx != -1:
+        tail = text[idx:]
+        if re.fullmatch(r"__COLAB_RC__:-?\d*", tail):
+            cut = idx - 1 if idx > 0 and text[idx - 1] == "\n" else idx
+            return text[:cut], text[cut:]
+    # 检查末尾是否命中 `\n__COLAB_RC__:` 的任意真前缀（最多 14 个字符）
+    max_probe = min(len(text), len(_BASH_RC_MARKER) + 1)
+    for k in range(max_probe, 0, -1):
+        suffix = text[-k:]
+        if ("\n" + _BASH_RC_MARKER).startswith(suffix) or _BASH_RC_MARKER.startswith(suffix):
+            return text[:-k], suffix
+    return text, ""
+
+
+def _stream_kernel_with_rc_and_tunnel(
+    session_name: str,
+    py_payload: str,
+    *,
+    parse_rc: bool,
+    idle_timeout: int = 600,
+    cancel_event: threading.Event | None = None,
+):
+    """流式消费持久内核执行输出，统一处理跨 chunk 的 __COLAB_RC__ 剥离与隧道 URL 探测。"""
+    detected_tunnel: str | None = None
+    bash_rc: int | None = None
+    pending_stdout = ""
+
+    for ev in kernel_pool.execute_stream(
+        session_name=session_name,
+        py_code=py_payload,
+        idle_timeout=idle_timeout,
+        channel="default",
+        cancel_event=cancel_event,
+    ):
+        if ev.get("type") == "chunk":
+            txt = str(ev.get("text") or "")
+            stream_name = ev.get("stream") or "stdout"
+            if parse_rc and stream_name == "stdout":
+                combined = pending_stdout + txt
+                pending_stdout = ""
+                m = _BASH_RC_COMPLETE_RE.search(combined)
+                if m:
+                    bash_rc = int(m.group(1))
+                    txt = combined[: m.start()]
+                else:
+                    txt, pending_stdout = _split_partial_rc_tail(combined)
+            urls = _TUNNEL_URL_RE.findall(txt)
+            if urls:
+                detected_tunnel = urls[-1]
+                ev["detected_tunnel_url"] = detected_tunnel
+            ev["text"] = txt
+            if txt or ev.get("detected_tunnel_url"):
+                yield ev
+            continue
+
+        if parse_rc and pending_stdout:
+            m = _BASH_RC_RE.search(pending_stdout)
+            if m:
+                bash_rc = int(m.group(1))
+                leftover = pending_stdout[: m.start()]
+            else:
+                leftover = pending_stdout
+            pending_stdout = ""
+            if leftover:
+                flush_ev: dict[str, Any] = {"type": "chunk", "stream": "stdout", "text": leftover}
+                urls = _TUNNEL_URL_RE.findall(leftover)
+                if urls:
+                    detected_tunnel = urls[-1]
+                    flush_ev["detected_tunnel_url"] = detected_tunnel
+                yield flush_ev
+
+        if ev.get("type") == "done":
+            if parse_rc and bash_rc is not None:
+                ev["returncode"] = bash_rc
+                ev["ok"] = bash_rc == 0
+                if ev.get("disconnected_while_finishing"):
+                    ev["disconnected_while_finishing"] = False
+                    ev["error"] = "" if bash_rc == 0 else ev.get("error", "")
+            if detected_tunnel:
+                ev["detected_tunnel_url"] = detected_tunnel
+        yield ev
+
+
+def exec_stream(
+    session_name: str,
+    code: str,
+    language: str = "bash",
+    idle_timeout: int = 600,
+    cancel_event: threading.Event | None = None,
+):
+    """流式执行远端 Bash / Python 代码，逐块产出实时日志与隧道地址探测事件。"""
+    is_bash = str(language).lower() == "bash"
+    py_payload = _build_bash_stream_payload(code) if is_bash else code
+    yield from _stream_kernel_with_rc_and_tunnel(
+        session_name,
+        py_payload,
+        parse_rc=is_bash,
+        idle_timeout=idle_timeout,
+        cancel_event=cancel_event,
+    )
+
+
+def exec_local_script_stream(
+    session_name: str,
+    local_script_path: str,
+    companion_py_path: str | None = None,
+    script_args: dict[str, Any] | None = None,
+    extra_args: str = "",
+    idle_timeout: int = 600,
+    cancel_event: threading.Event | None = None,
+):
+    """将本地脚本及其配套 .py 同步至远端临时目录并流式执行。"""
+    from .local_scripts import build_local_script_exec_payload
+
+    built = build_local_script_exec_payload(
+        local_script_path=local_script_path,
+        companion_py_path=companion_py_path,
+        script_args=script_args,
+        extra_args=extra_args,
+    )
+    yield from _stream_kernel_with_rc_and_tunnel(
+        session_name,
+        built["py_payload"],
+        parse_rc=True,
+        idle_timeout=idle_timeout,
+        cancel_event=cancel_event,
+    )
+
+
+def exec_local_script_safe(
+    session_name: str,
+    local_script_path: str,
+    companion_py_path: str | None = None,
+    script_args: dict[str, Any] | None = None,
+    extra_args: str = "",
+    timeout: int = 35,
+    retries: int = 3,
+) -> dict[str, Any]:
+    """同步方式将本地脚本与配套 .py 上传至远端并执行（供 /api/exec 兼容调用）。"""
+    from .local_scripts import build_local_script_exec_payload
+
+    built = build_local_script_exec_payload(
+        local_script_path=local_script_path,
+        companion_py_path=companion_py_path,
+        script_args=script_args,
+        extra_args=extra_args,
+    )
+    t0 = time.time()
+    out, err, rc, attempts = kernel_pool.execute(
+        session_name=session_name,
+        py_code=built["py_payload"],
+        timeout=timeout,
+        retries=min(max(1, retries), 3),
+        channel="default",
+    )
+    m = _BASH_RC_RE.search(out)
+    if m:
+        rc = int(m.group(1))
+        out = out[: m.start()]
+    urls = _TUNNEL_URL_RE.findall(out + "\n" + err)
+    return {
+        "ok": rc == 0,
+        "returncode": rc,
+        "stdout": out,
+        "stderr": err.strip() if rc != 0 else err,
+        "elapsed_sec": round(time.time() - t0, 2),
+        "attempts": attempts,
+        "detected_tunnel_url": urls[-1] if urls else None,
+    }
+
+
 def exec_safe(
     session_name: str,
     code: str,
     language: str = "python",
     timeout: int = 35,
     retries: int = 3,
+    channel: str = "default",
 ) -> dict[str, Any]:
     """
     通过进程内持久 WebSocket 内核连接池快速执行远程 Python / Bash 代码；
@@ -668,11 +1274,32 @@ def exec_safe(
 
     t0 = time.time()
     try:
+        import httpx  # noqa: F401
+        import websockets.sync.client  # noqa: F401
+    except ImportError:
+        # 仅在确实缺少直连依赖时回退 CLI 子进程模式，避免掩盖运行时内部 ImportError 导致重复执行
+        cli_payload = py_payload
+        if is_bash:
+            cli_payload = (
+                "import subprocess, sys\n"
+                f"cmd = {code!r}\n"
+                "p = subprocess.run(cmd, shell=True, text=True, capture_output=True)\n"
+                "if p.stdout:\n"
+                "    print(p.stdout, end='')\n"
+                "if p.stderr:\n"
+                "    print(p.stderr, end='', file=sys.stderr)\n"
+                "if p.returncode != 0:\n"
+                "    sys.exit(p.returncode)\n"
+            )
+        return _exec_via_colab_cli(session_name, cli_payload, timeout=timeout, retries=retries)
+
+    try:
         out, err, rc, attempts = kernel_pool.execute(
             session_name=session_name,
             py_code=py_payload,
             timeout=timeout,
             retries=min(max(1, retries), 3),
+            channel=channel,
         )
         if is_bash:
             m = _BASH_RC_RE.search(out)
@@ -689,22 +1316,6 @@ def exec_safe(
             "attempts": attempts,
             "detected_tunnel_url": urls[-1] if urls else None,
         }
-    except ImportError:
-        # 缺少 websockets/httpx 时回退 CLI 子进程模式
-        cli_payload = py_payload
-        if is_bash:
-            cli_payload = (
-                "import subprocess, sys\n"
-                f"cmd = {code!r}\n"
-                "p = subprocess.run(cmd, shell=True, text=True, capture_output=True)\n"
-                "if p.stdout:\n"
-                "    print(p.stdout, end='')\n"
-                "if p.stderr:\n"
-                "    print(p.stderr, end='', file=sys.stderr)\n"
-                "if p.returncode != 0:\n"
-                "    sys.exit(p.returncode)\n"
-            )
-        return _exec_via_colab_cli(session_name, cli_payload, timeout=timeout, retries=retries)
     except Exception as exc:
         return {
             "ok": False,
@@ -715,62 +1326,6 @@ def exec_safe(
             "attempts": max(1, retries),
             "detected_tunnel_url": None,
         }
-
-
-def launch_background_task(
-    session_name: str,
-    bash_command: str,
-    log_path: str = "/tmp/colab_station_task.log",
-) -> dict[str, Any]:
-    """通过 nohup 在远端脱机启动长耗时脚本，1~3 秒内立即返回，避免阻塞连接。"""
-    py_code = f"""
-import subprocess, time
-cmd = {bash_command!r}
-log_path = {log_path!r}
-wrapped = f"nohup bash -lc {{cmd!r}} > {{log_path!r}} 2>&1 </dev/null & echo PID=$!"
-p = subprocess.run(wrapped, shell=True, text=True, capture_output=True)
-print(p.stdout.strip())
-if p.stderr.strip():
-    print(p.stderr.strip())
-"""
-    res = exec_safe(session_name, py_code, language="python", timeout=30, retries=3)
-    pid = None
-    m = re.search(r"PID=(\d+)", res.get("stdout", ""))
-    if m:
-        pid = int(m.group(1))
-    res["pid"] = pid
-    res["log_path"] = log_path
-    return res
-
-
-def tail_remote_log(
-    session_name: str,
-    log_path: str = "/tmp/colab_station_task.log",
-    lines: int = 80,
-) -> dict[str, Any]:
-    """安全拉取远端日志末尾，并自动探测是否已生成 Cloudflare 隧道链接。"""
-    py_code = f"""
-import collections, os
-p = {log_path!r}
-n = {int(lines)}
-if not os.path.exists(p):
-    print("(日志文件尚未生成:", p, ")")
-else:
-    size = os.path.getsize(p)
-    if size == 0:
-        print("(日志文件已创建但暂无输出内容:", p, ")")
-    else:
-        with open(p, "r", encoding="utf-8", errors="replace") as f:
-            tail_lines = list(collections.deque(f, maxlen=n))
-        content = "".join(tail_lines)
-        if not content.strip():
-            print("(日志文件暂无可见文本内容，当前大小:", size, "字节)")
-        else:
-            print(content, end="" if content.endswith("\\n") else "\\n")
-"""
-    res = exec_safe(session_name, py_code, language="python", timeout=20, retries=2)
-    res["log_path"] = log_path
-    return res
 
 
 _METRICS_REMOTE_SCRIPT = """
@@ -895,7 +1450,7 @@ def collect_runtime_metrics(session_name: str) -> dict[str, Any]:
     if not clean:
         raise ValueError("session_name 不能为空")
 
-    res = exec_safe(clean, _METRICS_REMOTE_SCRIPT, language="python", timeout=15, retries=2)
+    res = exec_safe(clean, _METRICS_REMOTE_SCRIPT, language="python", timeout=15, retries=2, channel="metrics")
     if not res.get("ok"):
         raise RuntimeError(_format_remote_error(res.get("stderr") or "采集远端资源负载失败"))
 
@@ -910,3 +1465,438 @@ def collect_runtime_metrics(session_name: str) -> dict[str, Any]:
             return data
 
     raise RuntimeError(_format_remote_error(f"未能解析远端资源采样结果: {stdout[:200]}"))
+
+
+_SOFT_RESET_REMOTE_SCRIPT = """
+import json
+import os
+import signal
+import subprocess
+import time
+
+my_pid = os.getpid()
+
+# 1. 构建完整的受保护祖先链（当前内核 -> jupyter-server -> PID 1）
+def _read_ppid_and_pgid(pid):
+    ppid, pgid = 0, 0
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
+            raw = f.read()
+        rparen = raw.rfind(")")
+        if rparen != -1:
+            fields = raw[rparen + 2 :].split()
+            if len(fields) >= 3:
+                ppid = int(fields[1])
+                pgid = int(fields[2])
+    except Exception:
+        pass
+    return ppid, pgid
+
+def _read_cmdline(pid):
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read().replace(b"\\x00", b" ").decode("utf-8", errors="replace").strip()
+    except Exception:
+        return ""
+
+def _read_cwd(pid):
+    try:
+        return os.readlink(f"/proc/{pid}/cwd")
+    except Exception:
+        return ""
+
+protected_pids = {1, my_pid}
+cur = my_pid
+for _ in range(32):
+    ppid, _ = _read_ppid_and_pgid(cur)
+    if ppid <= 1 or ppid in protected_pids:
+        break
+    protected_pids.add(ppid)
+    cur = ppid
+
+# 系统基础设施关键字白名单：绝不误杀 Colab 内核网关、代理节点、SSH 通道与云盘挂载守护进程
+_PROTECTED_KEYWORDS = (
+    "jupyter-server",
+    "jupyter-notebook",
+    "jupyter-lab",
+    "ipykernel_launcher",
+    "colab_kernel_launcher",
+    "dap_multiplexer",
+    "oom_monitor",
+    "kernel_manager_proxy",
+    "language_service",
+    "/datalab/",
+    "/tools/node/",
+    "colab-fileshim",
+    "colab_daemon",
+    "sshd",
+    "fusermount",
+    "drive",
+    "google-drive",
+    "tini",
+    "dumb-init",
+    "systemd",
+    "rsyslogd",
+    "dbus-daemon",
+    "udevd",
+)
+
+def _is_protected_proc(pid, cmdline):
+    if pid in protected_pids or pid <= 1:
+        return True
+    low = cmdline.lower()
+    if not low:
+        return True
+    for kw in _PROTECTED_KEYWORDS:
+        if kw in low:
+            # 特例：用户脚本路径恰好包含 drive（如 /content/drive/.../start_*.sh）不应被当作挂载守护进程保护
+            if kw == "drive" and ("/content/drive/" in low) and not ("fuse" in low or "mount" in low or "drive_fs" in low or "drivefs" in low):
+                continue
+            return True
+    return False
+
+# 收集所有受保护进程所在的进程组，避免 killpg 误伤系统进程组
+all_procs = {}
+protected_pgids = set()
+try:
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        pid = int(entry)
+        cmd = _read_cmdline(pid)
+        ppid, pgid = _read_ppid_and_pgid(pid)
+        cwd = _read_cwd(pid)
+        prot = _is_protected_proc(pid, cmd)
+        all_procs[pid] = {"ppid": ppid, "pgid": pgid, "cmd": cmd, "cwd": cwd, "protected": prot}
+        if prot and pgid > 0:
+            protected_pgids.add(pgid)
+except Exception:
+    pass
+
+# 2. 收集 GPU 计算进程，并沿父进程链向上揪出外层非系统守护进程（如 serve/server.py）
+gpu_pids = []
+bg_pids = []
+gpu_pid_set = set()
+bg_pid_set = set()
+
+try:
+    p = subprocess.run(
+        ["nvidia-smi", "--query-compute-apps=pid", "--format=csv,noheader,nounits"],
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    if p.returncode == 0 and p.stdout.strip():
+        for row in p.stdout.strip().splitlines():
+            s = row.strip()
+            if s.isdigit():
+                pid = int(s)
+                info = all_procs.get(pid)
+                if info and info["protected"]:
+                    continue
+                if pid not in protected_pids and pid not in gpu_pid_set:
+                    gpu_pid_set.add(pid)
+                    gpu_pids.append(pid)
+                    # 向上追溯直接/间接非受保护父进程（例如 serve/server.py 拉起的 strata-poly）
+                    anc = info["ppid"] if info else 0
+                    for _ in range(8):
+                        if anc <= 1 or anc in protected_pids:
+                            break
+                        anc_info = all_procs.get(anc)
+                        if not anc_info or anc_info["protected"]:
+                            break
+                        if anc not in gpu_pid_set and anc not in bg_pid_set:
+                            bg_pid_set.add(anc)
+                            bg_pids.append(anc)
+                        anc = anc_info["ppid"]
+except Exception:
+    pass
+
+# 3. 扫描 /proc，清理所有用户后台服务与脚本进程（含脱离 GPU 独立存活的 serve/server.py、cloudflared 等）
+_USER_SERVICE_KEYWORDS = (
+    "serve/server.py",
+    "strata-poly",
+    "strata-vision",
+    "llama-server",
+    "cloudflared",
+    "vllm",
+    "sglang",
+    "ollama",
+    "comfyui",
+    "gradio",
+    "uvicorn",
+    "gunicorn",
+    "tensorboard",
+    "ngrok",
+    "frpc",
+    "/tmp/colab_station_scripts/",
+)
+
+for pid, info in all_procs.items():
+    if info["protected"] or pid in gpu_pid_set or pid in bg_pid_set:
+        continue
+    cmd = info["cmd"]
+    low = cmd.lower()
+    matched = any(k in low for k in _USER_SERVICE_KEYWORDS)
+    if not matched:
+        # 仅匹配命令行明确运行 /content/ 下用户目录脚本/可执行文件的进程，避免误伤系统代理进程
+        if "/content/" in cmd and not ("drivefs" in low or "fusermount" in low or "colab_kernel" in low or "ipykernel" in low):
+            matched = True
+    if matched:
+        bg_pid_set.add(pid)
+        bg_pids.append(pid)
+
+# 4. 统一先 SIGTERM（仅对独立进程组组长 pgid==pid 使用 killpg，避免误伤共享进程组），等待后补 SIGKILL
+all_targets = list(gpu_pids) + [x for x in bg_pids if x not in gpu_pid_set]
+killed_pgids = set()
+
+for pid in all_targets:
+    info = all_procs.get(pid)
+    pgid = info["pgid"] if info else 0
+    try:
+        if pgid == pid and pgid > 1 and pgid not in protected_pgids and pgid not in killed_pgids:
+            os.killpg(pgid, signal.SIGTERM)
+            killed_pgids.add(pgid)
+        else:
+            os.kill(pid, signal.SIGTERM)
+    except Exception:
+        pass
+
+if all_targets:
+    time.sleep(0.8)
+    for pgid in list(killed_pgids):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except Exception:
+            pass
+    for pid in all_targets:
+        try:
+            os.kill(pid, 0)
+            os.kill(pid, signal.SIGKILL)
+        except Exception:
+            pass
+
+print("__RESET_JSON__:" + json.dumps({
+    "killed_gpu_pids": gpu_pids,
+    "killed_bg_pids": bg_pids,
+}, ensure_ascii=False))
+""".strip()
+
+
+def reset_runtime_soft(session_name: str) -> dict[str, Any]:
+    """
+    快速软重置运行时：保留当前 GPU 实例、/content 文件与 Google Drive 挂载，
+    彻底清理占用 GPU 显存的进程及用户后台服务进程（如 serve/server.py、cloudflared 等），
+    并销毁/重置所有 Jupyter 内核与本地连接池。
+    """
+    clean = str(session_name or "").strip()
+    if not clean:
+        raise ValueError("session_name 不能为空")
+
+    t0 = time.time()
+    killed_gpu_pids: list[int] = []
+    killed_bg_pids: list[int] = []
+    try:
+        res = exec_safe(clean, _SOFT_RESET_REMOTE_SCRIPT, language="python", timeout=20, retries=1, channel="metrics")
+        stdout = res.get("stdout") or ""
+        for line in reversed(stdout.splitlines()):
+            s = line.strip()
+            if s.startswith("__RESET_JSON__:"):
+                payload = json.loads(s[len("__RESET_JSON__:") :].strip())
+                if isinstance(payload.get("killed_gpu_pids"), list):
+                    killed_gpu_pids = [int(x) for x in payload["killed_gpu_pids"]]
+                if isinstance(payload.get("killed_bg_pids"), list):
+                    killed_bg_pids = [int(x) for x in payload["killed_bg_pids"]]
+                break
+    except Exception:
+        pass
+
+    # 销毁该运行时上的全部 Jupyter 内核，彻底释放 Python 内存与显存（超时自动重建连接重试）
+    proxy_url = _effective_proxy_url()
+    rec = kernel_pool._ensure_fresh_session(clean, force_refresh=False)
+
+    def _delete_all_kernels(session_rec: dict[str, Any]) -> int:
+        hc = kernel_pool._get_http_client(proxy_url)
+        base_url = str(session_rec["url"]).rstrip("/")
+        headers = {
+            "X-Colab-Runtime-Proxy-Token": str(session_rec["token"]),
+            "X-Colab-Client-Agent": "colab-cli",
+        }
+        rk = hc.get(f"{base_url}/api/kernels", headers=headers)
+        if rk.status_code in (401, 403):
+            raise PermissionError(f"HTTP {rk.status_code}")
+        rk.raise_for_status()
+        kernels = rk.json() if isinstance(rk.json(), list) else []
+        deleted = 0
+        for item in kernels:
+            kid = item.get("id")
+            if not kid:
+                continue
+            try:
+                rd = hc.delete(f"{base_url}/api/kernels/{kid}", headers=headers)
+                if rd.status_code < 400 or rd.status_code == 404:
+                    deleted += 1
+            except Exception:
+                pass
+        return deleted
+
+    deleted_kernels = 0
+    last_reset_exc: Exception | None = None
+    for attempt in range(1, 3):
+        try:
+            deleted_kernels = _delete_all_kernels(rec)
+            last_reset_exc = None
+            break
+        except PermissionError:
+            rec = kernel_pool._ensure_fresh_session(clean, force_refresh=True)
+            deleted_kernels = _delete_all_kernels(rec)
+            last_reset_exc = None
+            break
+        except Exception as exc:
+            last_reset_exc = exc
+            low = str(exc).lower()
+            if attempt < 2 and any(k in low for k in ("timed out", "timeout", "eof", "closed", "reset", "disconnected")):
+                kernel_pool._reset_http_client(proxy_url)
+                time.sleep(0.8)
+                continue
+            raise
+    if last_reset_exc is not None:
+        raise last_reset_exc
+
+    kernel_pool.invalidate(clean)
+    _save_session_kernel_state(clean, None, None)
+    prewarm_session(clean)
+
+    return {
+        "session_name": clean,
+        "killed_gpu_pids": killed_gpu_pids,
+        "killed_bg_pids": killed_bg_pids,
+        "deleted_kernels": deleted_kernels,
+        "elapsed_sec": round(time.time() - t0, 2),
+    }
+
+
+_CLEAR_CONTENT_REMOTE_SCRIPT = """
+import json
+import os
+import shutil
+
+root = "/content"
+skipped = []
+errors = []
+removed_count = 0
+
+if not os.path.isdir(root):
+    print("__CLEAR_JSON__:" + json.dumps({
+        "removed_count": 0,
+        "freed_mb": 0.0,
+        "skipped": [],
+        "errors": ["/content 目录不存在"],
+    }, ensure_ascii=False))
+else:
+    before_used = shutil.disk_usage(root).used
+    for name in sorted(os.listdir(root)):
+        full = os.path.join(root, name)
+        # 严格保护 Google Drive 挂载目录及任意系统挂载点，绝不误删云盘数据
+        if name == "drive" or os.path.ismount(full):
+            skipped.append(name)
+            continue
+        if os.path.islink(full):
+            try:
+                target = os.path.realpath(full)
+                if target == "/content/drive" or target.startswith("/content/drive/") or os.path.ismount(target):
+                    skipped.append(name)
+                    continue
+            except Exception:
+                pass
+        try:
+            if os.path.islink(full) or os.path.isfile(full):
+                os.unlink(full)
+            elif os.path.isdir(full):
+                shutil.rmtree(full)
+            else:
+                os.unlink(full)
+            removed_count += 1
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+    after_used = shutil.disk_usage(root).used
+    freed_mb = round(max(0, before_used - after_used) / (1024 * 1024), 1)
+    print("__CLEAR_JSON__:" + json.dumps({
+        "removed_count": removed_count,
+        "freed_mb": freed_mb,
+        "skipped": skipped,
+        "errors": errors,
+    }, ensure_ascii=False))
+""".strip()
+
+
+def _is_drive_mounted_fast(session_name: str) -> bool:
+    """毫秒级通过持久 WS 检查远端 /content/drive 是否处于挂载状态，避免 CLI 子进程超时误判。"""
+    check_code = (
+        "import os\n"
+        "p = '/content/drive'\n"
+        "m = os.path.ismount(p)\n"
+        "if not m:\n"
+        "    try:\n"
+        "        with open('/proc/mounts', 'r', encoding='utf-8') as f:\n"
+        "            m = any(' /content/drive ' in line for line in f)\n"
+        "    except Exception:\n"
+        "        pass\n"
+        "print('__DRIVE_MOUNTED__:' + ('1' if m else '0'))\n"
+    )
+    res = exec_safe(session_name, check_code, language="python", timeout=15, retries=1, channel="metrics")
+    if res.get("ok"):
+        for line in reversed((res.get("stdout") or "").splitlines()):
+            s = line.strip()
+            if s == "__DRIVE_MOUNTED__:1":
+                return True
+            if s == "__DRIVE_MOUNTED__:0":
+                return False
+    st = colab_bridge.drive_status(session_name)
+    return bool(isinstance(st, dict) and st.get("mounted") is True)
+
+
+def clear_content_dir(session_name: str) -> dict[str, Any]:
+    """
+    安全清空远端 /content 下的本地文件与目录：
+    1. 先通过快速远端检查（+ 缓存/CLI 兜底）确认 Google Drive 是否挂载，如已挂载则强制先卸载（卸载失败立即中止）；
+    2. 卸载完成后再遍历删除 /content 本地文件，并继续双保险跳过 /content/drive 及任何挂载点。
+    """
+    clean = str(session_name or "").strip()
+    if not clean:
+        raise ValueError("session_name 不能为空")
+
+    unmounted_drive = False
+    try:
+        mounted = _is_drive_mounted_fast(clean)
+    except Exception as exc:
+        raise RuntimeError(f"无法确认 Google Drive 挂载状态，为保护云盘数据已中止清空: {exc}") from exc
+
+    if mounted:
+        try:
+            colab_bridge.unmount_drive(clean)
+            unmounted_drive = True
+        except Exception as exc:
+            raise RuntimeError(f"清空前自动卸载 Google Drive 失败，为保护云盘数据已中止清空: {exc}") from exc
+
+    res = exec_safe(clean, _CLEAR_CONTENT_REMOTE_SCRIPT, language="python", timeout=60, retries=2, channel="metrics")
+    if not res.get("ok"):
+        raise RuntimeError(_format_remote_error(res.get("stderr") or "清空 /content 失败"))
+
+    stdout = res.get("stdout") or ""
+    for line in reversed(stdout.splitlines()):
+        s = line.strip()
+        if s.startswith("__CLEAR_JSON__:"):
+            data = json.loads(s[len("__CLEAR_JSON__:") :].strip())
+            data["session_name"] = clean
+            data["unmounted_drive"] = unmounted_drive
+            data["drive_mounted"] = False
+            data["elapsed_sec"] = res.get("elapsed_sec")
+            ep = colab_bridge._resolve_session_endpoint(clean)
+            if ep:
+                with colab_bridge._DRIVE_LOCK:
+                    colab_bridge._DRIVE_MOUNT_CACHE[ep] = False
+            return data
+
+    raise RuntimeError(_format_remote_error(f"未能解析清空 /content 结果: {stdout[:200]}"))
+

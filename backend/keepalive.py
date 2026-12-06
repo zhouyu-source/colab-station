@@ -26,41 +26,55 @@ class KeepaliveWorker:
         self.last_status: str = "等待首次心跳"
         self._thread: threading.Thread | None = None
 
+    def is_alive(self) -> bool:
+        return bool(self._thread is not None and self._thread.is_alive())
+
     def start(self) -> None:
-        if self.running:
+        if self.running and self.is_alive():
             return
         self._stop.clear()
         self.running = True
-        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread = threading.Thread(target=self._loop, daemon=True, name=f"keepalive-{self.session_name}")
         self._thread.start()
 
-    def stop(self) -> None:
+    def stop(self, join_timeout: float = 0.0) -> None:
         self._stop.set()
         self.running = False
+        if join_timeout > 0 and self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=join_timeout)
 
     def ping_once(self) -> dict[str, Any]:
-        res = exec_safe(
-            self.session_name,
-            "import time; print('COLAB_STATION_PING_OK', int(time.time()))",
-            language="python",
-            timeout=25,
-            retries=2,
-        )
-        self.last_ping_at = datetime.now().strftime("%H:%M:%S")
-        if res.get("ok") and "COLAB_STATION_PING_OK" in res.get("stdout", ""):
-            self.ok_count += 1
-            self.last_status = "正常"
-        else:
+        try:
+            res = exec_safe(
+                self.session_name,
+                "import time; print('COLAB_STATION_PING_OK', int(time.time()))",
+                language="python",
+                timeout=25,
+                retries=2,
+                channel="metrics",
+            )
+            self.last_ping_at = datetime.now().strftime("%H:%M:%S")
+            if res.get("ok") and "COLAB_STATION_PING_OK" in res.get("stdout", ""):
+                self.ok_count += 1
+                self.last_status = "正常"
+            else:
+                self.fail_count += 1
+                err_lines = (res.get("stderr") or "心跳无响应").splitlines()
+                err = (err_lines[-1] if err_lines else "心跳无响应")[:120]
+                self.last_status = f"异常: {err}"
+        except Exception as exc:
+            self.last_ping_at = datetime.now().strftime("%H:%M:%S")
             self.fail_count += 1
-            err = (res.get("stderr") or "心跳无响应").splitlines()[-1][:120]
-            self.last_status = f"异常: {err}"
+            self.last_status = f"异常: {str(exc)[:120]}"
         return self.to_dict()
 
     def _loop(self) -> None:
-        self.ping_once()
-        while not self._stop.wait(self.interval_sec):
+        try:
             self.ping_once()
-        self.running = False
+            while not self._stop.wait(self.interval_sec):
+                self.ping_once()
+        finally:
+            self.running = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -84,7 +98,7 @@ class KeepaliveManager:
             interval_sec = int(load_config().get("keepalive_interval_sec") or 600)
         with self._lock:
             old = self._workers.get(session_name)
-            if old and old.running:
+            if old and old.running and old.is_alive():
                 return old.to_dict()
             w = KeepaliveWorker(session_name, interval_sec)
             self._workers[session_name] = w

@@ -1389,9 +1389,9 @@ def test_env_colab_ext_wiring_and_component_install_layout(tmp_path: Path, monke
     idx_auth = js.index("5. Google 账号授权")
     idx_wt = js.index("6. Windows Terminal")
     assert idx_uv < idx_cli < idx_ssh < idx_key < idx_auth < idx_wt
-    assert "installEnvComponent('uv'" in js
-    assert "installEnvComponent('colab'" in js
-    assert "installEnvComponent('openssh'" in js
+    assert 'compBtn("uv"' in js or "installEnvComponent('uv'" in js
+    assert 'compBtn("colab"' in js or "installEnvComponent('colab'" in js
+    assert 'compBtn("openssh"' in js or "installEnvComponent('openssh'" in js
     assert "generateSshKeyFromCard(" in js
     assert "renderEnvChecks(snap.environment)" in js
     css = (PROJECT_ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
@@ -1506,4 +1506,1022 @@ def test_frontend_optimistic_updates_and_env_auth_sync():
         snippet = js[start : start + 1600]
         assert "await refreshOverview(" not in snippet, f"{fn_sig} 不应阻塞等待全局刷新"
         assert "refreshOverviewBackground(" in snippet, f"{fn_sig} 应触发后台静默校准"
+
+
+def test_kernel_pool_skips_busy_kernel_isolates_metrics_and_disables_ws_ping(tmp_path: Path, monkeypatch):
+    import sys
+    from types import ModuleType
+    from backend import safe_exec
+
+    acc_dir = tmp_path / "accounts" / "zhouyu"
+    acc_dir.mkdir(parents=True)
+    rec = {
+        "L4-BUSY": {
+            "name": "L4-BUSY",
+            "url": "https://example.colab.dev",
+            "token": "tok-1",
+            "endpoint": "ep-1",
+            "token_expires_at": "2099-01-01T00:00:00Z",
+            "kernel_id": "kid-busy",
+            "session_id": None,
+        }
+    }
+    (tmp_path / "sessions.json").write_text(json.dumps(rec), encoding="utf-8")
+    (acc_dir / "sessions.json").write_text(json.dumps(rec), encoding="utf-8")
+
+    monkeypatch.setattr(colab_bridge, "COLAB_CONFIG_ROOT", tmp_path)
+    monkeypatch.setattr(safe_exec, "COLAB_CONFIG_ROOT", tmp_path)
+    monkeypatch.setattr(colab_bridge, "_active_account_name", lambda: "zhouyu")
+
+    connected_urls = []
+    connect_kwargs_list = []
+
+    class FakeWS:
+        def __init__(self, fail_timeout=False, omit_idle=False):
+            self.fail_timeout = fail_timeout
+            self.omit_idle = omit_idle
+            self.queue = []
+
+        def send(self, text):
+            req = json.loads(text)
+            msg_id = req["header"]["msg_id"]
+            if self.fail_timeout:
+                return
+            self.queue.append(json.dumps({"parent_header": {"msg_id": msg_id}, "msg_type": "stream", "content": {"name": "stdout", "text": "ok\n\n__COLAB_RC__:0\n"}}))
+            if not self.omit_idle:
+                self.queue.append(json.dumps({"parent_header": {"msg_id": msg_id}, "msg_type": "status", "content": {"execution_state": "idle"}}))
+            self.queue.append(json.dumps({"parent_header": {"msg_id": msg_id}, "msg_type": "execute_reply", "content": {"status": "ok"}}))
+
+        def recv(self, timeout=10):
+            if self.fail_timeout or not self.queue:
+                raise TimeoutError("远端执行超过 5s 超时")
+            return self.queue.pop(0)
+
+        def close(self):
+            pass
+
+    def fake_connect(url, **kwargs):
+        connected_urls.append(url)
+        connect_kwargs_list.append(kwargs)
+        # 第一次连 kid-idle-1 时模拟中文超时，验证自动切换新内核
+        if "/api/kernels/kid-idle-1/" in url and len(connected_urls) == 1:
+            return FakeWS(fail_timeout=True)
+        # 第三次连接（metrics 通道）模拟只返回 execute_reply 但不发 status:idle
+        if len(connected_urls) == 3:
+            return FakeWS(fail_timeout=False, omit_idle=True)
+        return FakeWS(fail_timeout=False)
+
+    class FakeResp:
+        def __init__(self, code, data):
+            self.status_code = code
+            self._data = data
+
+        def json(self):
+            return self._data
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    created_new = []
+
+    class FakeHttp:
+        is_closed = False
+
+        def get(self, url, headers=None):
+            if url.endswith("/api/kernels"):
+                return FakeResp(
+                    200,
+                    [
+                        {"id": "kid-busy", "execution_state": "busy", "last_activity": "2099-01-01T00:00:02Z"},
+                        {"id": "kid-idle-1", "execution_state": "idle", "last_activity": "2099-01-01T00:00:01Z"},
+                        {"id": "kid-idle-2", "execution_state": "idle", "last_activity": "2099-01-01T00:00:00Z"},
+                    ],
+                )
+            if url.endswith("/api/sessions"):
+                return FakeResp(200, [])
+            return FakeResp(200, {"id": "kid-new", "execution_state": "idle"})
+
+        def post(self, url, headers=None, json=None):
+            created_new.append(url)
+            return FakeResp(201, {"id": "kid-new", "execution_state": "idle"})
+
+        def close(self):
+            self.is_closed = True
+
+    fake_ws_mod = ModuleType("websockets.sync.client")
+    fake_ws_mod.connect = fake_connect
+    monkeypatch.setitem(sys.modules, "websockets.sync.client", fake_ws_mod)
+
+    pool = safe_exec._PersistentKernelPool()
+    monkeypatch.setattr(safe_exec, "kernel_pool", pool)
+    monkeypatch.setattr(pool, "_get_http_client", lambda proxy_url: FakeHttp())
+
+    # 1. default 通道应跳过 kid-busy，先选 kid-idle-1，超时后自动切到 kid-idle-2 并成功
+    r1 = safe_exec.exec_safe("L4-BUSY", "echo ok", language="bash", timeout=5, retries=2, channel="default")
+    assert r1["ok"] is True
+    assert r1["attempts"] == 2
+    assert not any("kid-busy" in u for u in connected_urls)
+    assert any("kid-idle-1" in u for u in connected_urls)
+    assert any("kid-idle-2" in u for u in connected_urls)
+
+    # 2. metrics 通道与 default 通道隔离，避开 default 已占用的 kid-idle-2
+    r2 = safe_exec.exec_safe("L4-BUSY", "echo ok", language="bash", timeout=5, retries=1, channel="metrics")
+    assert r2["ok"] is True
+    assert "/api/kernels/kid-idle-1/" in connected_urls[-1]
+
+    # 3. 验证禁用 WS 客户端 ping 保活（防止 Colab 代理不回 Ping 触发 1011 断连）
+    assert all(kw.get("ping_interval") is None and kw.get("ping_timeout") is None for kw in connect_kwargs_list)
+    pool.close_all()
+
+
+def test_exec_stream_sse_and_stop_endpoint():
+    fake_events = [
+        {"type": "chunk", "stream": "stdout", "text": "line 1\n"},
+        {
+            "type": "chunk",
+            "stream": "stdout",
+            "text": "tunnel ready: https://demo-abc123.trycloudflare.com\n",
+            "detected_tunnel_url": "https://demo-abc123.trycloudflare.com",
+        },
+        {
+            "type": "done",
+            "ok": True,
+            "returncode": 0,
+            "cancelled": False,
+            "elapsed_sec": 1.25,
+            "detected_tunnel_url": "https://demo-abc123.trycloudflare.com",
+        },
+    ]
+
+    client = TestClient(app)
+    with patch("backend.server.safe_exec.exec_stream", return_value=iter(fake_events)):
+        with client.stream(
+            "POST",
+            "/api/exec/stream",
+            json={"session_name": "L4-TEST", "code": "echo hi", "language": "bash", "idle_timeout": 600},
+        ) as resp:
+            assert resp.status_code == 200
+            assert "text/event-stream" in resp.headers.get("content-type", "")
+            body = "".join(resp.iter_text())
+    assert "event: started" in body
+    assert "event: chunk" in body
+    assert "demo-abc123.trycloudflare.com" in body
+    assert "event: done" in body
+
+    with patch("backend.server.safe_exec.interrupt_exec", return_value=True) as mock_int:
+        r_stop = client.post("/api/exec/stop", json={"session_name": "L4-TEST"})
+    assert r_stop.status_code == 200
+    assert r_stop.json()["data"]["interrupted"] is True
+    mock_int.assert_called_once_with("L4-TEST")
+
+    html = (PROJECT_ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    js = (PROJECT_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
+    css = (PROJECT_ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
+    assert "btn-exec-stop" in html
+    assert "btn-close-detected-tunnel" in html
+    assert "/api/exec/stream" in js
+    assert "/api/exec/stop" in js
+    assert "stopConsoleExec" in js
+    assert "clearDetectedTunnel" in js
+    assert "function withBusyKey(" in js
+    assert "busyActions: new Map()" in js
+    assert "云盘：挂载中..." in js
+    assert 'dismissProvisionBox(${tidArg}, this)">${icon("x")}关闭</button>' in js
+    assert ".provision-card .runtime-card-top" in css
+    assert ".btn.is-busy" in css
+
+
+def test_soft_reset_and_clear_content_protect_drive(tmp_path: Path, monkeypatch):
+    from backend import safe_exec
+
+    # 1. 真实验证清空脚本在本地临时目录中会删除普通文件与目录，但绝对保留 drive 目录及其文件
+    fake_content = tmp_path / "content"
+    fake_content.mkdir()
+    (fake_content / "temp.txt").write_text("hello", encoding="utf-8")
+    (fake_content / "models").mkdir()
+    (fake_content / "models" / "a.bin").write_bytes(b"123456")
+    drive_dir = fake_content / "drive"
+    drive_dir.mkdir()
+    (drive_dir / "important.txt").write_text("do not delete", encoding="utf-8")
+
+    local_script = safe_exec._CLEAR_CONTENT_REMOTE_SCRIPT.replace('root = "/content"', f"root = {str(fake_content)!r}")
+    ns: dict = {}
+    import io, contextlib
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        exec(local_script, ns)
+    out = buf.getvalue()
+    assert "__CLEAR_JSON__:" in out
+    parsed = json.loads(out.split("__CLEAR_JSON__:", 1)[1].strip())
+    assert parsed["removed_count"] == 2
+    assert "drive" in parsed["skipped"]
+    assert not (fake_content / "temp.txt").exists()
+    assert not (fake_content / "models").exists()
+    assert (drive_dir / "important.txt").read_text(encoding="utf-8") == "do not delete"
+
+    # 2. 验证 reset_runtime_soft 清理 GPU 进程、删除全部内核并失效本地缓存
+    deleted_ids = []
+
+    class FakeResp:
+        def __init__(self, code, data=None):
+            self.status_code = code
+            self._data = data
+
+        def json(self):
+            return self._data
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    class FakeHttp:
+        def get(self, url, headers=None):
+            return FakeResp(200, [{"id": "k1"}, {"id": "k2"}])
+
+        def delete(self, url, headers=None):
+            deleted_ids.append(url.rsplit("/", 1)[-1])
+            return FakeResp(204)
+
+    monkeypatch.setattr(safe_exec, "exec_safe", lambda *a, **kw: {"ok": True, "stdout": '__RESET_JSON__:{"killed_gpu_pids":[1234]}\n'})
+    monkeypatch.setattr(safe_exec.kernel_pool, "_ensure_fresh_session", lambda sn, force_refresh=False: {"url": "https://x.colab.dev", "token": "t1"})
+    monkeypatch.setattr(safe_exec.kernel_pool, "_get_http_client", lambda proxy_url: FakeHttp())
+    invalidated = []
+    monkeypatch.setattr(safe_exec.kernel_pool, "invalidate", lambda sn: invalidated.append(sn))
+    monkeypatch.setattr(safe_exec, "_save_session_kernel_state", lambda *a, **kw: None)
+    monkeypatch.setattr(safe_exec, "prewarm_session", lambda sn: None)
+
+    r_reset = safe_exec.reset_runtime_soft("L4-TEST")
+    assert r_reset["killed_gpu_pids"] == [1234]
+    assert r_reset["deleted_kernels"] == 2
+    assert deleted_ids == ["k1", "k2"]
+    assert invalidated == ["L4-TEST"]
+
+    # 3. 验证 API 路由与前端双确认按钮
+    client = TestClient(app)
+    with patch("backend.server.safe_exec.reset_runtime_soft", return_value={"session_name": "L4-TEST", "killed_gpu_pids": [1], "deleted_kernels": 2}):
+        res1 = client.post("/api/runtimes/reset", json={"session_name": "L4-TEST"})
+        assert res1.status_code == 200
+        assert res1.json()["data"]["deleted_kernels"] == 2
+
+    with patch("backend.server.safe_exec.clear_content_dir", return_value={"session_name": "L4-TEST", "removed_count": 3, "freed_mb": 12.5, "skipped": ["drive"], "unmounted_drive": True}):
+        res2 = client.post("/api/runtimes/clear-content", json={"session_name": "L4-TEST"})
+        assert res2.status_code == 200
+        assert res2.json()["data"]["skipped"] == ["drive"]
+        assert res2.json()["data"]["unmounted_drive"] is True
+
+    # 4. 验证 clear_content_dir 检测到已挂载云盘时先卸载云盘；卸载失败则中止绝不执行清空
+    unmount_calls = []
+    exec_calls = []
+    monkeypatch.setattr(safe_exec, "_is_drive_mounted_fast", lambda sn: True)
+    monkeypatch.setattr(colab_bridge, "unmount_drive", lambda sn: unmount_calls.append(sn) or {"unmounted": True})
+    monkeypatch.setattr(
+        safe_exec,
+        "exec_safe",
+        lambda *a, **kw: exec_calls.append(a[0]) or {"ok": True, "stdout": '__CLEAR_JSON__:{"removed_count":1,"freed_mb":2.0,"skipped":[],"errors":[]}\n', "elapsed_sec": 0.5},
+    )
+    r_clr = safe_exec.clear_content_dir("L4-TEST")
+    assert unmount_calls == ["L4-TEST"]
+    assert exec_calls == ["L4-TEST"]
+    assert r_clr["unmounted_drive"] is True
+    assert r_clr["drive_mounted"] is False
+
+    exec_calls.clear()
+    monkeypatch.setattr(colab_bridge, "unmount_drive", lambda sn: (_ for _ in ()).throw(RuntimeError("unmount failed")))
+    try:
+        safe_exec.clear_content_dir("L4-TEST")
+        raise AssertionError("卸载云盘失败应中止清空")
+    except RuntimeError as exc:
+        assert "已中止清空" in str(exc)
+    assert exec_calls == []
+
+    # 5. 验证前端两排按钮无横向滚动、整卡锁定与卸载提示文案
+    js = (PROJECT_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
+    css = (PROJECT_ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
+    assert "runtime-actions-row-danger" in js
+    assert "runtime-actions-row-danger" in css
+    assert "cardLocked" in js
+    assert "先自动卸载云盘" in js
+    for fn_sig in ["async function actionResetRuntime(", "async function actionClearContent("]:
+        idx = js.index(fn_sig)
+        snippet = js[idx : idx + 1500]
+        assert "confirmDialog(" in snippet
+        assert "withBusyKey(" in snippet
+        assert "fetchRuntimeMetrics(" in snippet
+
+
+def test_execute_stream_auto_reattaches_on_ws_drop(tmp_path: Path, monkeypatch):
+    import sys
+    from types import ModuleType
+    from backend import safe_exec
+
+    acc_dir = tmp_path / "accounts" / "zhouyu"
+    acc_dir.mkdir(parents=True)
+    rec = {
+        "L4-DROP": {
+            "name": "L4-DROP",
+            "url": "https://example.colab.dev",
+            "token": "tok-drop",
+            "endpoint": "ep-drop",
+            "token_expires_at": "2099-01-01T00:00:00Z",
+            "kernel_id": "kid-stream-1",
+            "session_id": None,
+        }
+    }
+    (tmp_path / "sessions.json").write_text(json.dumps(rec), encoding="utf-8")
+    (acc_dir / "sessions.json").write_text(json.dumps(rec), encoding="utf-8")
+
+    monkeypatch.setattr(colab_bridge, "COLAB_CONFIG_ROOT", tmp_path)
+    monkeypatch.setattr(safe_exec, "COLAB_CONFIG_ROOT", tmp_path)
+    monkeypatch.setattr(colab_bridge, "_active_account_name", lambda: "zhouyu")
+
+    captured_msg_id = {"id": None}
+    ws_conn_urls = []
+
+    class DropFirstWS:
+        def __init__(self, idx):
+            self.idx = idx
+            self.step = 0
+
+        def send(self, text):
+            req = json.loads(text)
+            captured_msg_id["id"] = req["header"]["msg_id"]
+
+        def recv(self, timeout=1):
+            mid = captured_msg_id["id"]
+            self.step += 1
+            if self.idx == 1:
+                if self.step == 1:
+                    return json.dumps({"parent_header": {"msg_id": mid}, "msg_type": "stream", "content": {"name": "stdout", "text": "part 1\n"}})
+                raise RuntimeError("no close frame received or sent")
+            if self.step == 1:
+                return json.dumps({"parent_header": {"msg_id": mid}, "msg_type": "stream", "content": {"name": "stdout", "text": "part 2\n\n__COLAB_RC__:0\n"}})
+            if self.step == 2:
+                return json.dumps({"parent_header": {"msg_id": mid}, "msg_type": "status", "content": {"execution_state": "idle"}})
+            return json.dumps({"parent_header": {"msg_id": mid}, "msg_type": "execute_reply", "content": {"status": "ok"}})
+
+        def ping(self):
+            pass
+
+        def close(self):
+            pass
+
+    def fake_connect(url, **kwargs):
+        ws_conn_urls.append(url)
+        return DropFirstWS(len(ws_conn_urls))
+
+    class FakeResp:
+        def __init__(self, code, data):
+            self.status_code = code
+            self._data = data
+
+        def json(self):
+            return self._data
+
+        def raise_for_status(self):
+            if self.status_code >= 400:
+                raise RuntimeError(f"HTTP {self.status_code}")
+
+    class FakeHttp:
+        is_closed = False
+
+        def get(self, url, headers=None):
+            if url.endswith("/api/kernels"):
+                return FakeResp(200, [{"id": "kid-stream-1", "execution_state": "idle", "last_activity": "2099-01-01T00:00:00Z"}])
+            if url.endswith("/api/kernels/kid-stream-1"):
+                return FakeResp(200, {"id": "kid-stream-1", "execution_state": "busy"})
+            return FakeResp(404, {})
+
+        def close(self):
+            self.is_closed = True
+
+    fake_ws_mod = ModuleType("websockets.sync.client")
+    fake_ws_mod.connect = fake_connect
+    monkeypatch.setitem(sys.modules, "websockets.sync.client", fake_ws_mod)
+
+    pool = safe_exec._PersistentKernelPool()
+    monkeypatch.setattr(safe_exec, "kernel_pool", pool)
+    monkeypatch.setattr(pool, "_get_http_client", lambda proxy_url: FakeHttp())
+
+    events = list(safe_exec.exec_stream("L4-DROP", "echo long", language="bash", idle_timeout=60))
+    chunks = "".join(e.get("text", "") for e in events if e.get("type") == "chunk")
+    done_ev = [e for e in events if e.get("type") == "done"]
+    assert len(ws_conn_urls) == 2
+    assert "/api/kernels/kid-stream-1/" in ws_conn_urls[0]
+    assert "/api/kernels/kid-stream-1/" in ws_conn_urls[1]
+    assert "part 1\n" in chunks
+    assert "已自动无损重连" in chunks
+    assert "part 2\n" in chunks
+    assert len(done_ev) == 1 and done_ev[0]["ok"] is True
+    pool.close_all()
+
+
+def test_local_origin_guard_blocks_cross_origin_and_allows_local():
+    client = TestClient(app)
+
+    # 外部恶意站点 Origin 必须被 403 拦截
+    r_evil = client.get("/api/settings", headers={"Origin": "https://evil.example"})
+    assert r_evil.status_code == 403
+    assert r_evil.headers.get("access-control-allow-origin") != "*"
+
+    r_evil_post = client.post(
+        "/api/settings",
+        json={"updates": {"colab_exe": "C:\\Windows\\System32\\calc.exe"}},
+        headers={"Origin": "https://attacker.test"},
+    )
+    assert r_evil_post.status_code == 403
+
+    # 非本机 Host（DNS Rebinding）必须被 403 拦截
+    r_host = client.get("/api/settings", headers={"Host": "evil.example:18765"})
+    assert r_host.status_code == 403
+
+    # 本机 Origin 与无 Origin（CLI）正常放行
+    r_local = client.get("/api/settings", headers={"Origin": "http://127.0.0.1:18765"})
+    assert r_local.status_code == 200
+    assert r_local.headers.get("access-control-allow-origin") == "http://127.0.0.1:18765"
+
+    r_cli = client.get("/api/settings")
+    assert r_cli.status_code == 200
+
+
+def test_powershell_injection_blocked_in_login_and_ssh_terminal(monkeypatch):
+    import base64
+
+    monkeypatch.setattr(env_setup, "resolve_colab_exe", lambda: r"C:\fake\colab.exe")
+    monkeypatch.setattr(env_setup, "ensure_colab_ext", lambda colab_exe=None, allow_download=True: {"ok": True, "wired": True})
+
+    # 含 PowerShell 子表达式注入的账号别名必须直接报错拒绝
+    try:
+        env_setup.launch_account_login_terminal("$(calc)", is_new=True)
+        raise AssertionError("应拒绝非法账号别名")
+    except ValueError as exc:
+        assert "账号别名" in str(exc)
+
+    # open_ssh_terminal 使用单引号字面量转义，不会在双引号内展开 $()
+    captured = {}
+
+    def fake_popen(cmd, **kwargs):
+        captured["cmd"] = cmd
+        return object()
+
+    with (
+        patch("backend.colab_bridge.sync_session_files"),
+        patch("backend.colab_bridge._require_colab_exe", return_value=r"C:\fake\colab.exe"),
+        patch("backend.colab_bridge.resolve_colab_uv_python", return_value=None),
+        patch("backend.colab_bridge.resolve_ssh_proxy_bridge", return_value=None),
+        patch("backend.colab_bridge.shutil.which", return_value=None),
+        patch("backend.colab_bridge.subprocess.Popen", side_effect=fake_popen),
+    ):
+        colab_bridge.open_ssh_terminal("sess$(calc)")
+
+    decoded = base64.b64decode(captured["cmd"][-1]).decode("utf-16-le")
+    assert "'sess$(calc)'" in decoded
+    assert '"sess$(calc)"' not in decoded
+
+
+def test_keepalive_uses_isolated_metrics_channel():
+    from backend.keepalive import KeepaliveWorker
+
+    called = {}
+
+    def fake_exec_safe(session_name, code, **kwargs):
+        called["session_name"] = session_name
+        called["kwargs"] = kwargs
+        return {"ok": True, "stdout": "COLAB_STATION_PING_OK 123\n", "stderr": ""}
+
+    with patch("backend.keepalive.exec_safe", side_effect=fake_exec_safe):
+        w = KeepaliveWorker("L4-KA", 120)
+        st = w.ping_once()
+
+    assert st["ok_count"] == 1
+    assert called["kwargs"].get("channel") == "metrics"
+
+
+def test_forwards_api_list_auto_port_timeout_and_cli_foreground_cleanup(monkeypatch):
+    import io
+    from backend import cli, tunnel_manager
+
+    # 1. GET /api/forwards 与 POST /api/forwards/start（省略 local_port 自动分配）
+    client = TestClient(app)
+    with patch("backend.server.tunnel_manager.list_forwards", return_value=[{"local_port": 18188, "remote_port": 8188}]):
+        r_list = client.get("/api/forwards")
+        assert r_list.status_code == 200
+        assert r_list.json()["data"][0]["local_port"] == 18188
+
+    with patch(
+        "backend.server.tunnel_manager.start_forward",
+        return_value={"session_name": "L4-A", "remote_port": 8188, "local_port": 24567, "local_url": "http://127.0.0.1:24567"},
+    ) as m_start:
+        r_auto = client.post("/api/forwards/start", json={"session_name": "L4-A", "remote_port": 8188})
+        assert r_auto.status_code == 200
+        assert r_auto.json()["data"]["local_port"] == 24567
+        m_start.assert_called_once_with("L4-A", 8188, None)
+
+    # 2. start_forward 超时未就绪应自动终止进程并清理新建 mux；且 stdout 设为 DEVNULL、stderr 自动排空
+    tm = tunnel_manager.TunnelManager()
+    killed_procs = []
+    popen_kwargs_list = []
+
+    class HungProc:
+        def __init__(self):
+            self.pid = 9999
+            self.returncode = None
+            self.stderr = io.StringIO("warn line\n")
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            self.returncode = 0
+            killed_procs.append(self)
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            self.terminate()
+
+    def fake_popen(cmd, **kwargs):
+        popen_kwargs_list.append(kwargs)
+        return HungProc()
+
+    mux_stopped = []
+    monkeypatch.setattr(tm, "get_mux_port", lambda sn: None)
+    monkeypatch.setattr(tm, "ensure_mux", lambda sn: 23456)
+    monkeypatch.setattr(tm, "stop_mux", lambda sn: mux_stopped.append(sn) or True)
+
+    fake_clock = {"t": 0.0}
+
+    def fake_time():
+        fake_clock["t"] += 6.0
+        return fake_clock["t"]
+
+    with (
+        patch("backend.tunnel_manager.shutil.which", return_value="ssh.exe"),
+        patch("backend.tunnel_manager._alloc_free_port", return_value=29999),
+        patch("backend.tunnel_manager._port_open", return_value=False),
+        patch("backend.tunnel_manager.subprocess.Popen", side_effect=fake_popen),
+        patch("backend.tunnel_manager.time.time", side_effect=fake_time),
+        patch("backend.tunnel_manager.time.sleep", return_value=None),
+    ):
+        try:
+            tm.start_forward("L4-TIMEOUT", remote_port=8188, local_port=None)
+            raise AssertionError("端口未就绪超时应抛出 RuntimeError")
+        except RuntimeError as exc:
+            assert "连接超时" in str(exc)
+
+    assert len(killed_procs) == 1
+    assert mux_stopped == ["L4-TIMEOUT"]
+    assert popen_kwargs_list[0]["stdout"] == tunnel_manager.subprocess.DEVNULL
+
+    # 3. CLI forward start --foreground 退出时应调用 stop_all() 同时释放共享 mux
+    stop_all_called = []
+
+    class FakeTM:
+        def start_forward(self, sn, rp, lp):
+            return {"local_port": lp or 25555, "local_url": f"http://127.0.0.1:{lp or 25555}"}
+
+        def stop_all(self):
+            stop_all_called.append(True)
+
+    with (
+        patch("backend.tunnel_manager.TunnelManager", return_value=FakeTM()),
+        patch("backend.cli.time.sleep", side_effect=KeyboardInterrupt),
+    ):
+        rc = cli.main(["forward", "start", "L4-FG", "8188", "--foreground"])
+    assert rc == 130
+    assert stop_all_called == [True]
+
+
+def test_exec_stream_split_rc_marker_future_import_and_idle_disconnect(tmp_path: Path, monkeypatch):
+    from backend import safe_exec
+
+    # 1. 验证含 from __future__ import 的首次执行脚本通过语法编译校验
+    wrapped = safe_exec._wrap_cwd_init_code("from __future__ import annotations\nx: int = 1\n")
+    compile(wrapped, "<test>", "exec")
+
+    # 2. 验证多位数退出码 __COLAB_RC__:12 跨多个 chunk 拆分仍可精准提取退出码且不泄露原始标记
+    fake_stream = [
+        {"type": "chunk", "stream": "stdout", "text": "hello world\n__COLAB_"},
+        {"type": "chunk", "stream": "stdout", "text": "RC__:1"},
+        {"type": "chunk", "stream": "stdout", "text": "2\n"},
+        {"type": "done", "ok": True, "returncode": 0, "cancelled": False, "elapsed_sec": 0.4, "error": ""},
+    ]
+    with patch.object(safe_exec.kernel_pool, "execute_stream", return_value=iter(fake_stream)):
+        evs = list(safe_exec.exec_stream("L4-SPLIT", "exit 12", language="bash"))
+
+    chunks = "".join(e.get("text", "") for e in evs if e.get("type") == "chunk")
+    done_ev = [e for e in evs if e.get("type") == "done"][0]
+    assert chunks == "hello world"
+    assert "__COLAB_RC__" not in chunks
+    assert done_ev["returncode"] == 12
+    assert done_ev["ok"] is False
+
+    # 3. 验证重连发现 kernel 已 idle 且未捕获退出码时不再静默返回 ok=True
+    fake_idle_stream = [
+        {"type": "chunk", "stream": "stderr", "text": "\n[连接保活] 代理切换期间远端任务已结束\n"},
+        {
+            "type": "done",
+            "ok": False,
+            "returncode": -3,
+            "cancelled": False,
+            "disconnected_while_finishing": True,
+            "elapsed_sec": 1.2,
+            "error": "代理切换期间远端任务已结束，无法确认真实退出码",
+        },
+    ]
+    with patch.object(safe_exec.kernel_pool, "execute_stream", return_value=iter(fake_idle_stream)):
+        evs_idle = list(safe_exec.exec_stream("L4-IDLE", "sleep 1", language="bash"))
+    done_idle = [e for e in evs_idle if e.get("type") == "done"][0]
+    assert done_idle["ok"] is False
+    assert done_idle["returncode"] == -3
+
+
+def test_atomic_config_save_and_frozen_pip_python_resolution(tmp_path: Path, monkeypatch):
+    import sys
+    import threading
+
+    cfg_path = tmp_path / "config.json"
+    monkeypatch.setattr(settings, "CONFIG_PATH", cfg_path)
+
+    errors = []
+
+    def _worker(i: int) -> None:
+        try:
+            settings.save_config({"keepalive_interval_sec": 600 + i})
+            loaded = settings.load_config()
+            assert isinstance(loaded, dict)
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_worker, args=(i,)) for i in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert not errors
+    assert cfg_path.is_file()
+    assert json.loads(cfg_path.read_text(encoding="utf-8"))["keepalive_interval_sec"] >= 600
+
+    # PyInstaller 冻结环境下 _resolve_system_python_cmd 绝不返回 sys.executable
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    with patch("backend.env_setup.shutil.which", side_effect=lambda name: r"C:\Python312\python.exe" if name == "python" else None):
+        cmd = env_setup._resolve_system_python_cmd()
+    assert cmd == [r"C:\Python312\python.exe"]
+
+
+def test_local_script_discover_inspect_payload_and_api(tmp_path: Path, monkeypatch):
+    from backend import local_scripts
+
+    dist_sh = PROJECT_ROOT / "dist" / "start_qwen4_l4_strata.sh"
+    dist_py = PROJECT_ROOT / "dist" / "start_qwen4_l4_strata.py"
+
+    # 若 dist 目录下存在真实脚本，直接验证真实脚本解析结果
+    if dist_sh.is_file() and dist_py.is_file():
+        info_real = local_scripts.inspect_local_script(str(dist_sh))
+        assert Path(info_real["companion_py_path"]).resolve() == dist_py.resolve()
+        by_flag = {p["flag"]: p for p in info_real["params"]}
+        for expected_flag in ("--tunnel", "--model", "--ctx", "--host", "--port", "--vram-reserve-mib", "--vision"):
+            assert expected_flag in by_flag
+        assert by_flag["--tunnel"]["kind"] == "bool"
+        assert by_flag["--tunnel"]["default"] is False
+        assert by_flag["--model"]["default"] == "UD-IQ4_XS"
+        model_sugg = [s["value"] for s in by_flag["--model"]["suggestions"]]
+        assert "UD-IQ4_XS" in model_sugg and "UD-Q4_K_XL" in model_sugg
+        assert "35B-A3B" not in model_sugg
+        assert by_flag["--ctx"]["kind"] == "int"
+        assert by_flag["--ctx"]["default"] == 262144
+        ctx_sugg = [s["value"] for s in by_flag["--ctx"]["suggestions"]]
+        assert "262144" in ctx_sugg and "524288" in ctx_sugg
+        assert by_flag["--port"]["default"] == 18080
+        assert by_flag["--vram-reserve-mib"]["default"] == 768
+        assert by_flag["--vision"]["kind"] == "choice"
+        assert by_flag["--vision"]["choices"] == ["cpu", "gpu", "no"]
+        assert by_flag["--vision"]["default"] == "cpu"
+
+    # 在隔离临时目录中构造同类 .sh + .py 校验路径重写、远端载荷与不改动原文件
+    work_dir = tmp_path / "dist"
+    work_dir.mkdir()
+    sh_file = work_dir / "demo_launch.sh"
+    py_file = work_dir / "demo_launch.py"
+    orig_sh_text = '#!/usr/bin/env bash\nset -euo pipefail\nexec python3 -u "/content/drive/MyDrive/AI_Workstation/demo_launch.py" "$@"\n'
+    sh_file.write_text(orig_sh_text, encoding="utf-8")
+    py_file.write_text(
+        '"""示例部署脚本"""\n'
+        "import argparse, os\n"
+        "p = argparse.ArgumentParser()\n"
+        "p.add_argument('--tunnel', action='store_true', default=os.environ.get('ENABLE_TUNNEL') == '1')\n"
+        "p.add_argument('--model', default=os.environ.get('MODEL_QUANT', 'UD-IQ4_XS'), help='可选 UD-Q4_K_XL')\n"
+        "p.add_argument('--ctx', type=int, default=int(os.environ.get('CTX', '262144')))\n"
+        "p.add_argument('--vision', default='cpu', choices=['cpu', 'gpu', 'no'])\n",
+        encoding="utf-8",
+    )
+
+    built = local_scripts.build_local_script_exec_payload(
+        str(sh_file),
+        script_args={"--model": "UD-Q4_K_XL", "--ctx": "524288", "--tunnel": True, "--vision": "cpu"},
+        extra_args="--verbose",
+    )
+    assert built["cli_args"] == ["--tunnel", "--model", "UD-Q4_K_XL", "--ctx", "524288", "--verbose"]
+    assert set(built["synced_files"]) == {"demo_launch.sh", "demo_launch.py"}
+    # 原文件不被修改
+    assert sh_file.read_text(encoding="utf-8") == orig_sh_text
+
+    # 校验传入远端的载荷中 .sh 副本已重写为远端 /tmp/.../demo_launch.py
+    ns: dict = {}
+    exec(built["py_payload"].split("print(f\"[本地脚本同步]", 1)[0], ns)
+    assert "/tmp/colab_station_scripts/" in built["remote_dir"]
+    import base64 as _b64
+
+    rewritten_sh = _b64.b64decode(ns["_files_b64"]["demo_launch.sh"]).decode("utf-8")
+    assert f"{built['remote_dir']}/demo_launch.py" in rewritten_sh
+    assert "/content/drive/MyDrive" not in rewritten_sh
+
+    # 验证 API: /api/local-scripts/discover, /api/local-scripts/inspect, /api/presets, /api/exec/stream
+    cfg_path = tmp_path / "config.json"
+    monkeypatch.setattr(settings, "CONFIG_PATH", cfg_path)
+    monkeypatch.setattr(local_scripts, "_default_search_dirs", lambda: [work_dir])
+
+    client = TestClient(app)
+    r_disc = client.get("/api/local-scripts/discover")
+    assert r_disc.status_code == 200
+    items = r_disc.json()["data"]
+    assert len(items) == 1
+    assert items[0]["script_name"] == "demo_launch.sh"
+    assert items[0]["companion_py_name"] == "demo_launch.py"
+
+    r_insp = client.post("/api/local-scripts/inspect", json={"script_path": str(sh_file)})
+    assert r_insp.status_code == 200
+    assert len(r_insp.json()["data"]["params"]) == 4
+
+    r_preset = client.post(
+        "/api/presets",
+        json={
+            "id": "local_demo",
+            "name": "本地启动演示",
+            "description": "测试本地脚本预设",
+            "language": "bash",
+            "command": built["preview_cmd"],
+            "source_type": "local_script",
+            "local_script_path": str(sh_file),
+            "companion_py_path": str(py_file),
+            "script_args": {"--model": "UD-Q4_K_XL", "--ctx": 524288, "--tunnel": True},
+            "extra_args": "",
+        },
+    )
+    assert r_preset.status_code == 200
+    saved_p = next(p for p in r_preset.json()["data"] if p["id"] == "local_demo")
+    assert saved_p["source_type"] == "local_script"
+    assert saved_p["script_args"]["--model"] == "UD-Q4_K_XL"
+
+    fake_events = [
+        {"type": "chunk", "stream": "stdout", "text": "[本地脚本同步] ok\n"},
+        {"type": "done", "ok": True, "returncode": 0, "cancelled": False, "elapsed_sec": 0.3},
+    ]
+    with patch("backend.server.safe_exec.exec_local_script_stream", return_value=iter(fake_events)) as m_stream:
+        with client.stream(
+            "POST",
+            "/api/exec/stream",
+            json={
+                "session_name": "L4-LOCAL",
+                "code": "",
+                "language": "bash",
+                "local_script": {
+                    "script_path": str(sh_file),
+                    "companion_py_path": str(py_file),
+                    "script_args": {"--tunnel": True},
+                    "extra_args": "",
+                },
+            },
+        ) as resp:
+            assert resp.status_code == 200
+            body = "".join(resp.iter_text())
+    assert "[本地脚本同步] ok" in body
+    assert m_stream.called
+
+
+def test_soft_reset_kills_outer_server_py_and_protects_system_daemons(tmp_path: Path):
+    import contextlib
+    import io
+    from backend import safe_exec
+
+    # 1. 验证远端软重置脚本本身语法合法
+    compile(safe_exec._SOFT_RESET_REMOTE_SCRIPT, "<soft_reset>", "exec")
+
+    # 2. 在本地模拟 Linux /proc 树，验证非 GPU 外层 serve/server.py(1596) + cloudflared(1700) + GPU 进程(1601) 全部被清理，
+    #    同时 sshd(500)、jupyter-server(200)、drivefs(300) 与自身内核(999) 受到严格保护
+    fake_proc = {
+        1: (0, 1, "/sbin/init", "/"),
+        200: (1, 200, "/usr/local/bin/jupyter-server --port=8080", "/"),
+        300: (1, 300, "/opt/google/drive/drivefs --mount=/content/drive", "/"),
+        500: (1, 500, "/usr/sbin/sshd -D -p 2222", "/"),
+        999: (200, 999, "/usr/bin/python3 -m colab_kernel_launcher", "/content"),
+        1596: (1, 1596, "/content/PolyStrata/.venv/bin/python /content/PolyStrata/terminal/serve/server.py --port 18080", "/content/PolyStrata/terminal"),
+        1601: (1596, 1596, "/content/PolyStrata/terminal/engine-poly/strata-poly --port 18080", "/content/PolyStrata/terminal"),
+        1700: (1, 1700, "/usr/local/bin/cloudflared tunnel --url http://127.0.0.1:18080", "/content"),
+    }
+    killed_signals = []
+    killed_pgids = []
+
+    class FakeOS:
+        @staticmethod
+        def getpid():
+            return 999
+
+        @staticmethod
+        def listdir(path):
+            assert path == "/proc"
+            return [str(p) for p in fake_proc]
+
+        @staticmethod
+        def readlink(path):
+            pid = int(path.split("/")[2])
+            return fake_proc[pid][3]
+
+        @staticmethod
+        def kill(pid, sig):
+            killed_signals.append((pid, sig))
+
+        @staticmethod
+        def killpg(pgid, sig):
+            killed_pgids.append((pgid, sig))
+
+    class FakeSubproc:
+        @staticmethod
+        def run(cmd, **kwargs):
+            class R:
+                returncode = 0
+                stdout = "1601\n"
+
+            return R()
+
+    def fake_open(path, mode="r", **kwargs):
+        pid = int(str(path).split("/")[2])
+        ppid, pgid, cmdline, _ = fake_proc[pid]
+        if str(path).endswith("/stat"):
+            return io.StringIO(f"{pid} (proc) S {ppid} {pgid} {pgid} 0 -1\n")
+        if str(path).endswith("/cmdline"):
+            return io.BytesIO(cmdline.encode("utf-8").replace(b" ", b"\x00"))
+        raise FileNotFoundError(path)
+
+    class FakeSignal:
+        SIGTERM = 15
+        SIGKILL = 9
+
+    class FakeTime:
+        @staticmethod
+        def sleep(_s):
+            pass
+
+    # 替换脚本内 import 后的对象引用，执行并捕获 __RESET_JSON__
+    patched_script = (
+        safe_exec._SOFT_RESET_REMOTE_SCRIPT
+        .replace("import os\n", "os = _fake_os\n")
+        .replace("import signal\n", "signal = _fake_signal\n")
+        .replace("import subprocess\n", "subprocess = _fake_subproc\n")
+        .replace("import time\n", "time = _fake_time\n")
+    )
+    ns = {
+        "_fake_os": FakeOS,
+        "_fake_signal": FakeSignal,
+        "_fake_subproc": FakeSubproc,
+        "_fake_time": FakeTime,
+        "open": fake_open,
+    }
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        exec(patched_script, ns)
+    out = buf.getvalue()
+    assert "__RESET_JSON__:" in out
+    parsed = json.loads(out.split("__RESET_JSON__:", 1)[1].strip())
+    assert parsed["killed_gpu_pids"] == [1601]
+    assert 1596 in parsed["killed_bg_pids"]
+    assert 1700 in parsed["killed_bg_pids"]
+    # 确认系统基础设施零误杀
+    all_hit_pids = {p for p, _ in killed_signals} | {g for g, _ in killed_pgids}
+    assert not ({1, 200, 300, 500, 999} & all_hit_pids)
+    # 确认 serve/server.py(1596) 与 cloudflared(1700) 进程组均收到 SIGTERM 与 SIGKILL
+    assert (1596, 15) in killed_pgids and (1596, 9) in killed_pgids
+    assert (1700, 15) in killed_pgids and (1700, 9) in killed_pgids
+
+
+def test_code_review_hardening_fixes(tmp_path: Path, monkeypatch):
+    from backend import keepalive, local_scripts, safe_exec, server
+
+    # 1. keepalive 遇到异常自愈，不导致线程死亡与永久假活
+    with patch("backend.keepalive.exec_safe", side_effect=RuntimeError("boom")):
+        w = keepalive.KeepaliveWorker("L4-KA-ERR", 60)
+        st = w.ping_once()
+        assert st["fail_count"] == 1
+        assert "boom" in st["last_status"]
+
+    # 2. stop_runtime 同时删除根与账户侧 sessions.json，sync_session_files 不会把死会话复活
+    monkeypatch.setattr(colab_bridge, "COLAB_CONFIG_ROOT", tmp_path)
+    monkeypatch.setattr(colab_bridge, "_active_account_name", lambda: "acct1")
+    acct_dir = tmp_path / "accounts" / "acct1"
+    acct_dir.mkdir(parents=True)
+    rec = {"L4-DEAD": {"endpoint": "ep-dead", "token": "t1"}, "L4-ALIVE": {"endpoint": "ep-alive", "token": "t2"}}
+    (tmp_path / "sessions.json").write_text(json.dumps(rec), encoding="utf-8")
+    (acct_dir / "sessions.json").write_text(json.dumps(rec), encoding="utf-8")
+    with patch("backend.colab_bridge._run_colab", return_value=(0, "stopped", "")):
+        colab_bridge.stop_runtime("L4-DEAD")
+    colab_bridge.sync_session_files()
+    assert "L4-DEAD" not in json.loads((tmp_path / "sessions.json").read_text(encoding="utf-8"))
+    assert "L4-DEAD" not in json.loads((acct_dir / "sessions.json").read_text(encoding="utf-8"))
+
+    # 3. _select_or_start_kernel 清理孤立内核时绝不误删 busy 内核
+    pool = safe_exec._PersistentKernelPool()
+    cleaned_ids = []
+
+    class FakeResp:
+        def __init__(self, data):
+            self.status_code = 200
+            self._data = data
+
+        def json(self):
+            return self._data
+
+        def raise_for_status(self):
+            pass
+
+    class FakeHttp:
+        def get(self, url, headers=None):
+            return FakeResp(
+                [
+                    {"id": "k-chosen", "execution_state": "idle", "last_activity": "2099-01-01T00:00:05Z"},
+                    {"id": "k-busy-web", "execution_state": "busy", "last_activity": "2099-01-01T00:00:04Z"},
+                    {"id": "k-idle-1", "execution_state": "idle", "last_activity": "2099-01-01T00:00:01Z"},
+                    {"id": "k-idle-2", "execution_state": "idle", "last_activity": "2099-01-01T00:00:02Z"},
+                    {"id": "k-idle-3", "execution_state": "idle", "last_activity": "2099-01-01T00:00:03Z"},
+                ]
+            )
+
+    monkeypatch.setattr(pool, "_get_http_client", lambda proxy_url: FakeHttp())
+    monkeypatch.setattr(pool, "_cleanup_orphan_kernels_bg", lambda _u, _h, ids, _p: cleaned_ids.extend(ids))
+    monkeypatch.setattr(safe_exec, "_save_session_kernel_state", lambda *a, **kw: None)
+    ent = pool._entry("L4-ORPHAN", "default")
+    kid = pool._select_or_start_kernel(ent, {"url": "https://x.colab.dev", "token": "t"}, None)
+    assert kid == "k-chosen"
+    assert "k-busy-web" not in cleaned_ids
+    assert set(cleaned_ids) == {"k-idle-1", "k-idle-2", "k-idle-3"}
+
+    # 4. execute_stream 消费者提前弃用（GeneratorExit）时自动 interrupt + 关闭 WS
+    interrupted = []
+    closed_ws = []
+
+    class YieldOnceWS:
+        def __init__(self):
+            self.mid = ""
+
+        def send(self, text):
+            self.mid = json.loads(text)["header"]["msg_id"]
+
+        def recv(self, timeout=1):
+            return json.dumps({"parent_header": {"msg_id": self.mid}, "msg_type": "stream", "content": {"name": "stdout", "text": "hi\n"}})
+
+        def close(self):
+            closed_ws.append(True)
+
+    ent2 = pool._entry("L4-ABANDON", "default")
+    ent2.ws = YieldOnceWS()
+    ent2.url = "https://x.colab.dev"
+    ent2.token = "tok"
+    ent2.kernel_id = "k1"
+    monkeypatch.setattr(pool, "_connect_ws", lambda *a, **kw: None)
+    monkeypatch.setattr(pool, "interrupt", lambda sn, channel="default": interrupted.append((sn, channel)) or True)
+    gen = pool.execute_stream("L4-ABANDON", "print('hi')")
+    first = next(gen)
+    assert first["type"] == "chunk"
+    gen.close()
+    assert interrupted == [("L4-ABANDON", "default")]
+    assert closed_ws == [True]
+
+    # 5. _stop_runtime_and_resources 即使 stop_runtime 失败仍清理端口转发
+    fw_closed = []
+    with (
+        patch("backend.server.keepalive_manager.stop"),
+        patch("backend.server.safe_exec.invalidate_session"),
+        patch("backend.server.colab_bridge.stop_runtime", side_effect=RuntimeError("remote fail")),
+        patch("backend.server.tunnel_manager.stop_session_forwards", side_effect=lambda sn: fw_closed.append(sn) or [18188]),
+    ):
+        try:
+            server._stop_runtime_and_resources("L4-FAILSTOP")
+            raise AssertionError("应透传 stop_runtime 异常")
+        except RuntimeError:
+            pass
+    assert fw_closed == ["L4-FAILSTOP"]
+
+    # 6. local_scripts.build_cli_args 保留 Windows 反斜杠路径
+    argv = local_scripts.build_cli_args([], {}, extra_args=r'--path "C:\Users\demo\model.gguf"')
+    assert argv == ["--path", r"C:\Users\demo\model.gguf"]
+
+
+
+
+
+
+
+
 

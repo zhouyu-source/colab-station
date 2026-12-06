@@ -20,18 +20,30 @@ CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _TOAST_APP_ID = r"{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe"
 
 
+def _ps_single_quote(val: str) -> str:
+    """将文本安全包装为 PowerShell 单引号字面量，防止引号截断或表达式展开。"""
+    return "'" + str(val).replace("'", "''") + "'"
+
+
 def notify_user_success(title: str, message: str) -> None:
     """发送带系统提示音的 Windows 原生系统通知（Toast），不弹出阻塞窗口。"""
     def _alert() -> None:
-        safe_title = html.escape(title)
-        safe_msg = html.escape(message)
+        xml_title = html.escape(title, quote=True)
+        xml_msg = html.escape(message, quote=True)
+        toast_xml = (
+            '<toast><visual><binding template="ToastText02">'
+            f'<text id="1">{xml_title}</text>'
+            f'<text id="2">{xml_msg}</text>'
+            '</binding></visual>'
+            '<audio src="ms-winsoundevent:Notification.Default"/></toast>'
+        )
         ps_script = (
             "[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null\n"
             "[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null\n"
             "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument\n"
-            f"$xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{safe_title}</text><text id=\"2\">{safe_msg}</text></binding></visual><audio src=\"ms-winsoundevent:Notification.Default\"/></toast>')\n"
+            f"$xml.LoadXml({_ps_single_quote(toast_xml)})\n"
             "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml)\n"
-            f"[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{_TOAST_APP_ID}').Show($toast)\n"
+            f"[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier({_ps_single_quote(_TOAST_APP_ID)}).Show($toast)\n"
         )
         encoded = base64.b64encode(ps_script.encode("utf-16-le")).decode("ascii")
         try:
@@ -47,14 +59,14 @@ def notify_user_success(title: str, message: str) -> None:
         except Exception:
             pass
 
-        # 回退方案：静音系统托盘气泡通知
+        # 回退方案：系统托盘气泡通知（纯文本无需 HTML 实体转义，仅做 PowerShell 单引号转义）
         fallback_ps = (
             "Add-Type -AssemblyName System.Windows.Forms\n"
             "Add-Type -AssemblyName System.Drawing\n"
             "$n = New-Object System.Windows.Forms.NotifyIcon\n"
             "$n.Icon = [System.Drawing.SystemIcons]::Information\n"
             "$n.Visible = $true\n"
-            f"$n.ShowBalloonTip(5000, '{safe_title}', '{safe_msg}', [System.Windows.Forms.ToolTipIcon]::Info)\n"
+            f"$n.ShowBalloonTip(5000, {_ps_single_quote(title)}, {_ps_single_quote(message)}, [System.Windows.Forms.ToolTipIcon]::Info)\n"
             "Start-Sleep -Seconds 5\n"
             "$n.Dispose()\n"
         )
@@ -535,12 +547,17 @@ class ProvisionTaskManager:
                 return
 
             # 校验实际分配到的硬件规格
-            rt_info = self._find_runtime(session_name) or {
+            found_rt = self._find_runtime(session_name)
+            hw_verified = found_rt is not None
+            if not hw_verified:
+                self._log(task, f"[提示] 暂未在会话列表中查询到 [{session_name}] 详情，先按请求规格占位。")
+            rt_info = found_rt or {
                 "session_name": session_name,
                 "hardware": gpu or tpu or "CPU",
                 "shape": "High-RAM" if high_mem else "Standard",
                 "variant": "GPU" if (gpu and gpu.upper() != "CPU") else "DEFAULT",
                 "endpoint": "",
+                "verified": False,
             }
             probed_vram = None
             if min_vram_gb > 0 and gpu and gpu.upper() != "CPU":
@@ -548,6 +565,8 @@ class ProvisionTaskManager:
                 probed_vram = _probe_vram_gb(session_name)
                 if probed_vram is not None:
                     self._log(task, f"探测到实际显存: {probed_vram:.1f} GB")
+                else:
+                    self._log(task, "[警告] 显存探测无响应（可能是容器仍在冷启动中）。")
 
             matched, reason = _matches_target(
                 runtime_info=rt_info,

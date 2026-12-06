@@ -29,7 +29,6 @@ def _resolve_log_file() -> Path:
         return fallback_dir / "app.log"
 
 
-APP_DIR = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
 LOG_FILE = _resolve_log_file()
 
 
@@ -56,6 +55,7 @@ import uvicorn
 
 from backend.app_icon import build_lightning_icon_image, ensure_app_icons
 from backend.keepalive import keepalive_manager
+from backend.safe_exec import close_all_kernels
 from backend.server import app, set_window_action_handler
 from backend.settings import load_config
 from backend.tunnel_manager import tunnel_manager
@@ -227,6 +227,7 @@ def main() -> None:
     finally:
         keepalive_manager.stop_all()
         tunnel_manager.stop_all()
+        close_all_kernels()
         server.should_exit = True
 
 
@@ -236,7 +237,8 @@ if __name__ == "__main__":
     except Exception:
         err_text = traceback.format_exc()
         try:
-            LOG_FILE.write_text(err_text, encoding="utf-8")
+            with open(LOG_FILE, "a", encoding="utf-8") as fp:
+                fp.write(f"\n[{time.strftime('%Y-%m-%d %H:%M:%S')}] 启动异常:\n{err_text}\n")
         except Exception:
             pass
         _show_error_box("Colab Station 启动失败", f"启动发生错误，详情已写入 {LOG_FILE}:\n\n{err_text[:1200]}")

@@ -52,8 +52,19 @@ class EventBroker:
             except queue.Full:
                 try:
                     q.get_nowait()
-                    q.put_nowait(msg)
-                except Exception:
+                except queue.Empty:
+                    pass
+                try:
+                    q.put_nowait(
+                        {
+                            "seq": msg["seq"],
+                            "type": "state_changed",
+                            "source": "server",
+                            "ts": msg["ts"],
+                            "data": {"action": "overflow_resync", "overflow": True},
+                        }
+                    )
+                except queue.Full:
                     pass
         return msg
 

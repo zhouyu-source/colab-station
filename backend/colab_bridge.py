@@ -8,6 +8,7 @@ import os
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.request
@@ -34,6 +35,27 @@ _SYNC_LOCK = threading.Lock()
 _WEB_OPTS_LOCK = threading.Lock()
 _WEB_OPTS_CACHE: tuple[float, dict[str, Any]] | None = None
 _DEFAULT_RUNTIME_VERSIONS = ["2026.10", "2026.07", "2026.04", "2026.01"]
+def _atomic_write_text(path: Path, content: str) -> None:
+    """使用同目录临时文件 + os.replace 原子写入，避免并发读或崩溃截断 JSON。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(content)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _ps_single_quote(val: str) -> str:
+    """将文本安全包装为 PowerShell 单引号字面量，防止 $() 子表达式展开。"""
+    return "'" + str(val).replace("'", "''") + "'"
+
+
 _CANCEL_TLS = threading.local()
 
 
@@ -47,11 +69,8 @@ def _get_cancel_event() -> threading.Event | None:
 
 
 def _kill_proc_tree(proc: subprocess.Popen) -> None:
-    try:
-        proc.kill()
-    except Exception:
-        pass
-    if os.name == "nt":
+    # Windows 下先按 PID 树杀（防止父进程先死导致孙进程脱离进程树）
+    if os.name == "nt" and getattr(proc, "pid", None):
         try:
             subprocess.run(
                 ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
@@ -61,6 +80,11 @@ def _kill_proc_tree(proc: subprocess.Popen) -> None:
             )
         except Exception:
             pass
+    try:
+        if proc.poll() is None:
+            proc.kill()
+    except Exception:
+        pass
 
 
 def _run_cancellable_subprocess(
@@ -267,9 +291,9 @@ def sync_session_files(session_name: str | None = None, account: str | None = No
                         changed_acct = True
 
         if changed_root:
-            root_file.write_text(json.dumps(root_data, indent=2), encoding="utf-8")
+            _atomic_write_text(root_file, json.dumps(root_data, indent=2))
         if changed_acct:
-            acct_file.write_text(json.dumps(acct_data, indent=2), encoding="utf-8")
+            _atomic_write_text(acct_file, json.dumps(acct_data, indent=2))
 
 
 def _is_empty_default_placeholder(item: dict[str, Any]) -> bool:
@@ -430,6 +454,7 @@ def fetch_web_runtime_options(force: bool = False) -> dict[str, Any]:
             return dict(_WEB_OPTS_CACHE[1])
 
     versions: list[str] = list(_DEFAULT_RUNTIME_VERSIONS)
+    fetched_ok = False
     try:
         env = build_subprocess_env()
         proxy_url = env.get("HTTPS_PROXY") or env.get("HTTP_PROXY")
@@ -458,6 +483,7 @@ def fetch_web_runtime_options(force: bool = False) -> dict[str, Any]:
                 clean_vers = [str(v).strip() for v in parsed if str(v).strip()]
                 if clean_vers:
                     versions = clean_vers
+                    fetched_ok = True
     except Exception:
         pass
 
@@ -474,8 +500,10 @@ def fetch_web_runtime_options(force: bool = False) -> dict[str, Any]:
         "high_mem_fixed_accelerators": ["L4", "G4", "H100", "V28", "V5E1", "V6E1"],
         "high_mem_selectable_accelerators": ["CPU", "T4", "A100"],
     }
+    # 联网成功缓存 10 分钟；失败回落仅短缓存 60 秒，避免网络恢复后长时间滞留旧版本列表
+    cache_ts = now if fetched_ok else (now - 540)
     with _WEB_OPTS_LOCK:
-        _WEB_OPTS_CACHE = (now, result)
+        _WEB_OPTS_CACHE = (cache_ts, result)
     return dict(result)
 
 
@@ -567,14 +595,16 @@ def switch_runtime_kernel(
     clean_type = str(runtime_type or "python3").strip()
     if clean_type not in ("python3", "ir", "julia") or clean_type == "python3":
         return {"switched": False, "runtime_type": "python3"}
+    clean_ver = str(runtime_version or "").strip()
     code = f"""
 import json, requests
+from urllib.parse import urlencode
 from colab_cli.common import state
 
 s = state.get_session({session_name!r})
 api_url = s.url.rstrip("/") + "/api/kernels"
-if {str(runtime_version or "").strip()!r}:
-    api_url += "?backend_version=" + {str(runtime_version or "").strip()!r}
+if {clean_ver!r}:
+    api_url += "?" + urlencode({{"backend_version": {clean_ver!r}}})
 resp = requests.post(
     api_url,
     json={{"name": {clean_type!r}}},
@@ -598,22 +628,26 @@ print(json.dumps({{"switched": True, "runtime_type": {clean_type!r}, "kernel_id"
 
 
 def stop_runtime(session_name: str) -> dict[str, Any]:
-    """停止指定命名运行时并清理本地同步配置。"""
+    """停止指定命名运行时并同时清理根与当前账号双端 sessions.json，避免同步复活死会话。"""
     rc, out, err = _run_colab(["stop", "-s", session_name], timeout=45)
     if rc != 0:
         raise RuntimeError(err or out or f"停止会话 {session_name} 失败")
 
-    # 同步删除根 sessions.json 中的残留条目
-    root_file = COLAB_CONFIG_ROOT / "sessions.json"
+    acc = _active_account_name()
+    targets = [
+        COLAB_CONFIG_ROOT / "sessions.json",
+        COLAB_CONFIG_ROOT / "accounts" / acc / "sessions.json",
+    ]
     with _SYNC_LOCK:
-        if root_file.exists():
-            try:
-                d = json.loads(root_file.read_text(encoding="utf-8"))
-                if isinstance(d, dict) and session_name in d:
-                    del d[session_name]
-                    root_file.write_text(json.dumps(d, indent=2), encoding="utf-8")
-            except Exception:
-                pass
+        for target_file in targets:
+            if target_file.exists():
+                try:
+                    d = json.loads(target_file.read_text(encoding="utf-8"))
+                    if isinstance(d, dict) and session_name in d:
+                        del d[session_name]
+                        _atomic_write_text(target_file, json.dumps(d, indent=2))
+                except Exception:
+                    pass
     return {"stopped": True, "session_name": session_name, "output": out}
 
 
@@ -814,22 +848,26 @@ def open_ssh_terminal(session_name: str) -> dict[str, Any]:
     bridge = resolve_ssh_proxy_bridge()
     ssh_exe = shutil.which("ssh")
     env = build_subprocess_env()
-    safe_sess = session_name.replace('"', "")
+    safe_sess = str(session_name or "").strip()
+    if not safe_sess:
+        raise ValueError("会话名称不能为空")
+    ps_sess = _ps_single_quote(safe_sess)
     if ssh_exe:
         from .tunnel_manager import tunnel_manager
 
-        mux_port = tunnel_manager.ensure_mux(session_name)
+        mux_port = tunnel_manager.ensure_mux(safe_sess)
         launch_line = (
-            f'& "{ssh_exe}" -p {mux_port} '
+            f"& {_ps_single_quote(ssh_exe)} -p {int(mux_port)} "
             "-o StrictHostKeyChecking=no -o UserKnownHostsFile=NUL -o LogLevel=ERROR "
             "-t root@127.0.0.1 'cd /content 2>/dev/null; exec ${SHELL:-/bin/bash} -l'"
         )
     elif uv_py and bridge is not None:
-        launch_line = f'& "{uv_py}" "{bridge}" ssh -s "{safe_sess}"'
+        launch_line = f"& {_ps_single_quote(uv_py)} {_ps_single_quote(str(bridge))} ssh -s {ps_sess}"
     else:
-        launch_line = f'& "{exe}" ssh -s "{safe_sess}"'
+        launch_line = f"& {_ps_single_quote(exe)} ssh -s {ps_sess}"
+    banner_text = _ps_single_quote(f"正在连接 Colab 运行时 [{safe_sess}] SSH 终端...")
     ps_script = (
-        f'Write-Host "正在连接 Colab 运行时 [{safe_sess}] SSH 终端..." -ForegroundColor Cyan\n'
+        f"Write-Host {banner_text} -ForegroundColor Cyan\n"
         f"{launch_line}\n"
         'Write-Host ""\n'
         'Write-Host "SSH 会话已退出。" -ForegroundColor Yellow\n'
@@ -853,16 +891,22 @@ def open_ssh_terminal(session_name: str) -> dict[str, Any]:
     return {"launched": True, "session_name": session_name, "launcher": launcher}
 
 
+def _set_drive_mount_cache(endpoint: str | None, mounted: bool) -> None:
+    if not endpoint:
+        return
+    with _DRIVE_LOCK:
+        if len(_DRIVE_MOUNT_CACHE) >= 200 and endpoint not in _DRIVE_MOUNT_CACHE:
+            _DRIVE_MOUNT_CACHE.pop(next(iter(_DRIVE_MOUNT_CACHE)))
+        _DRIVE_MOUNT_CACHE[endpoint] = mounted
+
+
 def mount_drive(session_name: str) -> dict[str, Any]:
     """零浏览器静默挂载 Google Drive (`colab drive mount -s <session_name>`)。"""
     sync_session_files(session_name)
     rc, out, err = _run_colab(["drive", "mount", "-s", session_name], timeout=60)
     if rc != 0:
         raise RuntimeError(err or out or f"挂载 Google Drive 失败 (rc={rc})")
-    ep = _resolve_session_endpoint(session_name)
-    if ep:
-        with _DRIVE_LOCK:
-            _DRIVE_MOUNT_CACHE[ep] = True
+    _set_drive_mount_cache(_resolve_session_endpoint(session_name), True)
     return {"mounted": True, "session_name": session_name, "output": out}
 
 
@@ -872,10 +916,7 @@ def unmount_drive(session_name: str) -> dict[str, Any]:
     rc, out, err = _run_colab(["drive", "umount", "-s", session_name], timeout=45)
     if rc != 0:
         raise RuntimeError(err or out or f"卸载 Google Drive 失败 (rc={rc})")
-    ep = _resolve_session_endpoint(session_name)
-    if ep:
-        with _DRIVE_LOCK:
-            _DRIVE_MOUNT_CACHE[ep] = False
+    _set_drive_mount_cache(_resolve_session_endpoint(session_name), False)
     return {"mounted": False, "session_name": session_name, "output": out}
 
 
@@ -891,10 +932,8 @@ def drive_status(session_name: str) -> dict[str, Any]:
         mounted = True
     elif rc == 0 and "mounted at" in text.lower():
         mounted = True
-    ep = _resolve_session_endpoint(session_name)
-    if ep and mounted is not None:
-        with _DRIVE_LOCK:
-            _DRIVE_MOUNT_CACHE[ep] = mounted
+    if mounted is not None:
+        _set_drive_mount_cache(_resolve_session_endpoint(session_name), mounted)
     return {
         "ok": rc == 0,
         "mounted": mounted,

@@ -10,7 +10,8 @@ import subprocess
 import threading
 import time
 import webbrowser
-from dataclasses import dataclass
+from collections import deque
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -66,12 +67,52 @@ def _terminate_proc_tree(proc: Any) -> None:
             pass
 
 
+def _start_stderr_drain(proc: Any, max_lines: int = 80) -> deque[str]:
+    """后台持续排空子进程 stderr 管道并保留最近日志，防止 Windows 管道缓冲区写满导致 SSH 僵死。"""
+    buf: deque[str] = deque(maxlen=max_lines)
+    stream = getattr(proc, "stderr", None)
+    if stream is None:
+        return buf
+
+    def _drain() -> None:
+        try:
+            for line in iter(stream.readline, ""):
+                s = str(line).rstrip()
+                if s:
+                    buf.append(s)
+        except Exception:
+            pass
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+
+    threading.Thread(target=_drain, daemon=True, name=f"ssh-stderr-{getattr(proc, 'pid', 'x')}").start()
+    return buf
+
+
+def _read_stderr_tail(proc: Any, buf: deque[str] | None = None) -> str:
+    if buf:
+        text = "\n".join(buf).strip()
+        if text:
+            return text
+    stream = getattr(proc, "stderr", None)
+    if stream is not None and not getattr(stream, "closed", False):
+        try:
+            return (stream.read() or "").strip()
+        except Exception:
+            return ""
+    return ""
+
+
 @dataclass
 class _MuxRecord:
     session_name: str
     mux_port: int
     proc: subprocess.Popen
     started_at: float
+    stderr_buf: deque[str] = field(default_factory=lambda: deque(maxlen=80))
 
 
 @dataclass
@@ -82,6 +123,7 @@ class ForwardRecord:
     proc: subprocess.Popen
     started_at: float
     last_error: str | None = None
+    stderr_buf: deque[str] = field(default_factory=lambda: deque(maxlen=80))
 
     def to_dict(self) -> dict[str, Any]:
         alive = self.proc.poll() is None
@@ -176,7 +218,7 @@ class TunnelManager:
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
+                stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
@@ -184,10 +226,12 @@ class TunnelManager:
                 env=env,
                 creationflags=CREATE_NO_WINDOW,
             )
-            deadline = time.time() + 12.0
-            while time.time() < deadline:
+            stderr_buf = _start_stderr_drain(proc)
+            deadline = time.monotonic() + 12.0
+            while time.monotonic() < deadline:
                 if proc.poll() is not None:
-                    err = (proc.stderr.read() if proc.stderr else "").strip()
+                    time.sleep(0.05)
+                    err = _read_stderr_tail(proc, stderr_buf)
                     if "429" in err or "Already-active SSH session" in err:
                         raise RuntimeError(
                             f"建立共享 SSH 网关失败（已有外部 colab ssh 占用会话）: {err}。"
@@ -199,7 +243,8 @@ class TunnelManager:
                 time.sleep(0.25)
 
             if proc.poll() is not None:
-                err = (proc.stderr.read() if proc.stderr else "").strip()
+                time.sleep(0.05)
+                err = _read_stderr_tail(proc, stderr_buf)
                 raise RuntimeError(f"SSH 共享网关启动失败: {err or f'exit={proc.returncode}'}")
             if not _port_open(mux_port):
                 _terminate_proc_tree(proc)
@@ -211,6 +256,7 @@ class TunnelManager:
                     mux_port=mux_port,
                     proc=proc,
                     started_at=time.time(),
+                    stderr_buf=stderr_buf,
                 )
             return mux_port
 
@@ -218,13 +264,15 @@ class TunnelManager:
         self,
         session_name: str,
         remote_port: int = 8188,
-        local_port: int = 18188,
+        local_port: int | None = 18188,
     ) -> dict[str, Any]:
         ssh_exe = shutil.which("ssh")
         if not ssh_exe:
             raise RuntimeError("未找到系统 OpenSSH (ssh.exe)，请先启用 Windows OpenSSH 客户端。")
 
-        if _port_open(local_port):
+        if local_port is None:
+            local_port = _alloc_free_port()
+        elif _port_open(local_port):
             raise RuntimeError(f"本机端口 {local_port} 已被其他程序占用，请换一个本机端口（如 18188 / 18189）。")
 
         had_mux = self.get_mux_port(session_name) is not None
@@ -247,7 +295,7 @@ class TunnelManager:
         proc = subprocess.Popen(
             cmd,
             stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
             encoding="utf-8",
@@ -255,12 +303,14 @@ class TunnelManager:
             env=env,
             creationflags=CREATE_NO_WINDOW,
         )
+        stderr_buf = _start_stderr_drain(proc)
 
         # 通过已建立的本地 mux 隧道发起端口转发通常 <1s 就绪
-        deadline = time.time() + 10.0
-        while time.time() < deadline:
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
             if proc.poll() is not None:
-                err = (proc.stderr.read() if proc.stderr else "").strip()
+                time.sleep(0.05)
+                err = _read_stderr_tail(proc, stderr_buf)
                 if not had_mux and not self._has_session_forwards(session_name):
                     self.stop_mux(session_name)
                 raise RuntimeError(f"SSH 端口转发启动失败: {err or f'exit={proc.returncode}'}")
@@ -269,10 +319,18 @@ class TunnelManager:
             time.sleep(0.2)
 
         if proc.poll() is not None:
-            err = (proc.stderr.read() if proc.stderr else "").strip()
+            time.sleep(0.05)
+            err = _read_stderr_tail(proc, stderr_buf)
             if not had_mux and not self._has_session_forwards(session_name):
                 self.stop_mux(session_name)
             raise RuntimeError(f"SSH 端口转发启动失败: {err or f'exit={proc.returncode}'}")
+
+        if not _port_open(local_port):
+            _terminate_proc_tree(proc)
+            if not had_mux and not self._has_session_forwards(session_name):
+                self.stop_mux(session_name)
+            err = _read_stderr_tail(proc, stderr_buf)
+            raise RuntimeError(f"SSH 端口转发连接超时（本机端口 {local_port} 未就绪）{f': {err}' if err else ''}")
 
         rec = ForwardRecord(
             session_name=session_name,
@@ -280,9 +338,14 @@ class TunnelManager:
             local_port=local_port,
             proc=proc,
             started_at=time.time(),
+            stderr_buf=stderr_buf,
         )
+        replaced_old: ForwardRecord | None = None
         with self._lock:
+            replaced_old = self._forwards.get(local_port)
             self._forwards[local_port] = rec
+        if replaced_old is not None and replaced_old.proc is not proc:
+            _terminate_proc_tree(replaced_old.proc)
         return rec.to_dict()
 
     def _has_session_forwards(self, session_name: str) -> bool:
@@ -337,15 +400,16 @@ class TunnelManager:
 
     def list_forwards(self) -> list[dict[str, Any]]:
         with self._lock:
-            items = []
-            for rec in list(self._forwards.values()):
-                if rec.proc.poll() is not None and rec.last_error is None:
-                    try:
-                        rec.last_error = (rec.proc.stderr.read() if rec.proc.stderr else "").strip() or f"exit={rec.proc.returncode}"
-                    except Exception:
-                        pass
-                items.append(rec.to_dict())
-            return items
+            records = list(self._forwards.values())
+        items = []
+        for rec in records:
+            if rec.proc.poll() is not None and rec.last_error is None:
+                try:
+                    rec.last_error = _read_stderr_tail(rec.proc, rec.stderr_buf) or f"exit={rec.proc.returncode}"
+                except Exception:
+                    pass
+            items.append(rec.to_dict())
+        return items
 
     def open_forward_url(self, local_port: int) -> dict[str, Any]:
         url = f"http://127.0.0.1:{local_port}"
