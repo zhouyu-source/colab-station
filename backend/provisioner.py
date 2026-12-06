@@ -546,11 +546,14 @@ class ProvisionTaskManager:
                 self._finish_cancelled(task, cleanup_runtime=True)
                 return
 
-            # 校验实际分配到的硬件规格
+            # 校验实际分配到的硬件规格（若列表有延迟先短重试一次）
             found_rt = self._find_runtime(session_name)
+            if found_rt is None and not task.cancel_event.is_set():
+                task.cancel_event.wait(0.3)
+                found_rt = self._find_runtime(session_name)
             hw_verified = found_rt is not None
             if not hw_verified:
-                self._log(task, f"[提示] 暂未在会话列表中查询到 [{session_name}] 详情，先按请求规格占位。")
+                self._log(task, f"[警告] 未能在服务端会话列表中核验 [{session_name}] 的实际硬件规格。")
             rt_info = found_rt or {
                 "session_name": session_name,
                 "hardware": gpu or tpu or "CPU",
@@ -568,16 +571,21 @@ class ProvisionTaskManager:
                 else:
                     self._log(task, "[警告] 显存探测无响应（可能是容器仍在冷启动中）。")
 
-            matched, reason = _matches_target(
-                runtime_info=rt_info,
-                requested_gpu=gpu,
-                requested_tpu=tpu,
-                requested_high_mem=high_mem,
-                min_vram_gb=min_vram_gb,
-                probed_vram_gb=probed_vram,
-            )
+            if hw_verified:
+                matched, reason = _matches_target(
+                    runtime_info=rt_info,
+                    requested_gpu=gpu,
+                    requested_tpu=tpu,
+                    requested_high_mem=high_mem,
+                    min_vram_gb=min_vram_gb,
+                    probed_vram_gb=probed_vram,
+                )
+            else:
+                matched, reason = False, "未能从服务端核验实际硬件规格"
 
             actual_desc = f"{rt_info.get('hardware')} / {rt_info.get('shape')}"
+            if not hw_verified:
+                actual_desc += "（未核验）"
             if probed_vram is not None:
                 actual_desc += f" ({probed_vram:.1f} GB)"
 
@@ -615,6 +623,7 @@ class ProvisionTaskManager:
                     "runtime_version": runtime_version,
                     "probed_vram_gb": round(probed_vram, 1) if probed_vram is not None else None,
                     "matched_target": matched,
+                    "verified": hw_verified,
                     "drive_mounted": drive_mounted,
                     "note": note,
                     "attempts": idx,

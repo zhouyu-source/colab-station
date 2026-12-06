@@ -8,6 +8,7 @@ import json
 import os
 import random
 import re
+import secrets
 import signal
 import sys
 import time
@@ -15,6 +16,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import colab_bridge, env_setup, safe_exec, settings
 from .provisioner import ProvisionTaskManager
@@ -51,6 +53,24 @@ def _print_json(payload: Any) -> None:
     print(json.dumps(payload, ensure_ascii=False, indent=2), flush=True)
 
 
+def _extract_server_port(server_url: str) -> int | None:
+    try:
+        parsed = urlsplit(server_url)
+        if parsed.port is not None:
+            return int(parsed.port)
+        return 443 if parsed.scheme == "https" else 80
+    except Exception:
+        return None
+
+
+def _auth_headers(server_url: str) -> dict[str, str]:
+    headers = {"X-Colab-Source": "cli"}
+    tok = settings.read_runtime_token(_extract_server_port(server_url))
+    if tok:
+        headers["X-Colab-Token"] = tok
+    return headers
+
+
 def _request_server(
     server_url: str,
     path: str,
@@ -60,7 +80,7 @@ def _request_server(
 ) -> Any:
     url = server_url.rstrip("/") + path
     data = None
-    headers = {"X-Colab-Source": "cli"}
+    headers = _auth_headers(server_url)
     if body is not None:
         data = json.dumps(body).encode("utf-8")
         headers["Content-Type"] = "application/json"
@@ -88,7 +108,8 @@ def _request_server(
 def _is_server_alive(server_url: str) -> bool:
     url = server_url.rstrip("/") + "/api/settings"
     try:
-        with urllib.request.urlopen(url, timeout=0.8) as resp:
+        req = urllib.request.Request(url, headers=_auth_headers(server_url), method="GET")
+        with urllib.request.urlopen(req, timeout=0.8) as resp:
             return resp.status == 200
     except Exception:
         return False
@@ -236,14 +257,20 @@ def _cmd_runtimes(args: argparse.Namespace) -> Any:
             snap = _request_server(args.server, "/api/runtimes/create", method="POST", body=payload)
             if args.no_wait:
                 return snap
-            task_id = snap.get("task_id") or ""
-            status_path = f"/api/runtimes/provision-status?task_id={task_id}" if task_id else "/api/runtimes/provision-status"
+            task_id = str((snap or {}).get("task_id") or "").strip()
+            if not task_id:
+                raise RuntimeError("服务端未返回有效的申请任务 ID (task_id)")
+            status_path = f"/api/runtimes/provision-status?task_id={task_id}"
+            wait_limit = max(10, int(getattr(args, "wait_timeout", 1800) or 1800))
+            wait_deadline = time.monotonic() + wait_limit
             while True:
                 cur = _request_server(args.server, status_path, method="GET")
                 if not cur.get("running"):
                     if cur.get("status") == "success":
                         return cur
                     raise RuntimeError(cur.get("error") or f"运行时申请结束 ({cur.get('status')})")
+                if time.monotonic() >= wait_deadline:
+                    raise TimeoutError(f"等待运行时申请超过 {wait_limit}s 超时 (task_id={task_id})")
                 time.sleep(1.0)
 
         if args.no_wait:
@@ -269,12 +296,17 @@ def _cmd_runtimes(args: argparse.Namespace) -> Any:
             return snap
 
         task_id = snap.get("task_id") or None
+        wait_limit = max(10, int(getattr(args, "wait_timeout", 1800) or 1800))
+        wait_deadline = time.monotonic() + wait_limit
         while True:
             cur = mgr.snapshot(task_id)
             if not cur.get("running"):
                 if cur.get("status") == "success":
                     return cur
                 raise RuntimeError(cur.get("error") or f"运行时申请结束 ({cur.get('status')})")
+            if time.monotonic() >= wait_deadline:
+                mgr.cancel(task_id)
+                raise TimeoutError(f"等待运行时申请超过 {wait_limit}s 超时")
             time.sleep(1.0)
     if args.runtimes_cmd == "tasks":
         if _should_use_server(args):
@@ -289,12 +321,23 @@ def _cmd_runtimes(args: argparse.Namespace) -> Any:
     raise ValueError(f"未知运行时操作: {args.runtimes_cmd}")
 
 
+def _read_text_auto(path: Path) -> str:
+    """读取本地脚本文件：优先 UTF-8 (含 BOM)，失败时兼容中文 Windows GB18030/GBK。"""
+    raw = path.read_bytes()
+    for enc in ("utf-8-sig", "gb18030"):
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace")
+
+
 def _cmd_exec(args: argparse.Namespace) -> Any:
     if args.file:
         code_path = Path(args.file)
         if not code_path.is_file():
             raise FileNotFoundError(f"脚本文件不存在: {args.file}")
-        code = code_path.read_text(encoding="utf-8")
+        code = _read_text_auto(code_path)
         lang = args.lang or ("python" if code_path.suffix.lower() == ".py" else "bash")
     elif args.command is not None:
         code = args.command
@@ -499,8 +542,19 @@ def _cmd_keepalive(args: argparse.Namespace) -> Any:
 def _cmd_serve(args: argparse.Namespace) -> Any:
     import uvicorn
     from .keepalive import keepalive_manager
-    from .server import app
+    from .server import app, configure_runtime_security
     from .tunnel_manager import tunnel_manager
+
+    api_token = secrets.token_urlsafe(32)
+    is_loopback = str(args.host or "").strip().lower() in ("127.0.0.1", "localhost", "::1")
+    if not is_loopback:
+        print(
+            f"[安全警告] 正在监听非回环地址 {args.host}:{args.port}，已强制启用随机 X-Colab-Token 鉴权。",
+            file=sys.stderr,
+            flush=True,
+        )
+    configure_runtime_security(port=args.port if is_loopback else None, api_token=api_token)
+    settings.write_runtime_token(api_token, args.port)
 
     try:
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")
@@ -632,6 +686,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rt_create.add_argument("--notify", action="store_true", help="独立 CLI 模式下分配成功时发送系统通知")
     p_rt_create.add_argument("--no-notify", action="store_true", help="联动桌面服务时禁用系统弹窗通知")
     p_rt_create.add_argument("--no-wait", action="store_true", help="异步提交后立即返回（默认等待分配完成）")
+    p_rt_create.add_argument("--wait-timeout", type=int, default=1800, help="等待分配完成的最长秒数（默认 1800）")
 
     p_rt_adopt = rt_sub.add_parser("adopt", parents=[common], help="接管网页端或外部创建的未命名实例")
     p_rt_adopt.add_argument("--name", default="", help="接管后的会话名称（留空则自动生成）")
@@ -713,11 +768,9 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     _configure_stdio_utf8()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
-    # 兼容 `colab-station --json <subcmd>` 与 `colab-station <subcmd> --json` 两种写法
-    json_flag = ("--json" in raw_argv) or ("-j" in raw_argv)
     parser = build_parser()
     args = parser.parse_args(raw_argv)
-    as_json = bool(getattr(args, "json", False) or json_flag)
+    as_json = bool(getattr(args, "json", False))
     args.json = as_json
     args.server = getattr(args, "server", DEFAULT_SERVER_URL)
     args.standalone = bool(getattr(args, "standalone", False))

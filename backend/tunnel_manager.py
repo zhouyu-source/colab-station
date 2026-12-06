@@ -21,6 +21,7 @@ from .settings import (
     resolve_colab_exe,
     resolve_colab_uv_python,
     resolve_ssh_proxy_bridge,
+    validate_session_name,
 )
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -93,16 +94,9 @@ def _start_stderr_drain(proc: Any, max_lines: int = 80) -> deque[str]:
 
 
 def _read_stderr_tail(proc: Any, buf: deque[str] | None = None) -> str:
+    """只从后台排空缓冲读取 stderr 尾部，避免与排空线程竞争同一管道。"""
     if buf:
-        text = "\n".join(buf).strip()
-        if text:
-            return text
-    stream = getattr(proc, "stderr", None)
-    if stream is not None and not getattr(stream, "closed", False):
-        try:
-            return (stream.read() or "").strip()
-        except Exception:
-            return ""
+        return "\n".join(buf).strip()
     return ""
 
 
@@ -142,16 +136,17 @@ class ForwardRecord:
 
 def build_ssh_proxy_command(session_name: str, colab_exe: str | None = None) -> str:
     """构造 OpenSSH ProxyCommand，优先经由 ssh_proxy_bridge 消除 403 Origin 握手问题。"""
+    clean_sn = validate_session_name(session_name)
     uv_py = resolve_colab_uv_python()
     bridge = resolve_ssh_proxy_bridge()
     if uv_py and bridge is not None:
         return subprocess.list2cmdline(
-            [uv_py, str(bridge), "ssh", "--proxy-mode", "-s", session_name]
+            [uv_py, str(bridge), "ssh", "--proxy-mode", "-s", clean_sn]
         )
     exe = colab_exe or resolve_colab_exe()
     if not exe:
         raise RuntimeError("未找到 colab.exe，请先安装 google-colab-cli。")
-    return subprocess.list2cmdline([exe, "ssh", "--proxy-mode", "-s", session_name])
+    return subprocess.list2cmdline([exe, "ssh", "--proxy-mode", "-s", clean_sn])
 
 
 class TunnelManager:
@@ -186,6 +181,7 @@ class TunnelManager:
 
     def ensure_mux(self, session_name: str) -> int:
         """为指定会话建立或复用唯一一条经 /colab/ssh 的本地回环 SSH 多路复用网关端口。"""
+        session_name = validate_session_name(session_name)
         ssh_exe = shutil.which("ssh")
         if not ssh_exe:
             raise RuntimeError("未找到系统 OpenSSH (ssh.exe)，请先启用 Windows OpenSSH 客户端。")
@@ -266,6 +262,7 @@ class TunnelManager:
         remote_port: int = 8188,
         local_port: int | None = 18188,
     ) -> dict[str, Any]:
+        session_name = validate_session_name(session_name)
         ssh_exe = shutil.which("ssh")
         if not ssh_exe:
             raise RuntimeError("未找到系统 OpenSSH (ssh.exe)，请先启用 Windows OpenSSH 客户端。")
@@ -373,6 +370,8 @@ class TunnelManager:
             if res.get("stopped"):
                 closed.append(p)
         self.stop_mux(target)
+        with self._lock:
+            self._mux_locks.pop(target, None)
         return closed
 
     def prune_stale_forwards(self, active_sessions: set[str]) -> list[int]:

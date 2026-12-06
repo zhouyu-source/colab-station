@@ -7,13 +7,16 @@ import asyncio
 import concurrent.futures
 import json
 import queue
+import re
+import secrets
 import threading
 import time
 from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -34,10 +37,20 @@ from .settings import (
 )
 from .tunnel_manager import tunnel_manager
 
-import re
-
 _LOCAL_ORIGIN_RE = re.compile(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$", re.I)
 _ALLOWED_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]", "testserver"}
+_API_TOKEN: str | None = None
+_ALLOWED_PORT: int | None = None
+
+
+def configure_runtime_security(
+    port: int | None = None,
+    api_token: str | None = None,
+) -> None:
+    """配置运行时本地服务安全策略（精准监听端口校验 + 随机 API 访问令牌）。"""
+    global _API_TOKEN, _ALLOWED_PORT
+    _ALLOWED_PORT = int(port) if port is not None else None
+    _API_TOKEN = str(api_token).strip() if api_token else None
 
 
 def _extract_hostname(host_header: str) -> str:
@@ -50,26 +63,56 @@ def _extract_hostname(host_header: str) -> str:
     return raw.split(":", 1)[0]
 
 
-app = FastAPI(title="Colab Station", version="0.3.1")
+app = FastAPI(title="Colab Station", version="0.4.0")
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",
     allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "X-Colab-Source"],
+    allow_headers=["Content-Type", "X-Colab-Source", "X-Colab-Token"],
 )
 
 
 @app.middleware("http")
 async def _local_origin_guard(request: Request, call_next):
-    """防止外部网页通过跨站请求或 DNS Rebinding 操控本地 Colab Station API。"""
+    """防止外部网页、本机其他端口服务或 DNS Rebinding 操控本地 Colab Station API。"""
     if request.url.path.startswith("/api/"):
         host = _extract_hostname(request.headers.get("host", ""))
         if host and host not in _ALLOWED_HOSTS:
             return JSONResponse(status_code=403, content={"ok": False, "detail": "拒绝非本机 Host 访问"})
         origin = (request.headers.get("origin") or "").strip()
-        if origin and not _LOCAL_ORIGIN_RE.match(origin):
-            return JSONResponse(status_code=403, content={"ok": False, "detail": "拒绝非本机 Origin 跨站访问"})
-    return await call_next(request)
+        if origin:
+            if not _LOCAL_ORIGIN_RE.match(origin):
+                return JSONResponse(status_code=403, content={"ok": False, "detail": "拒绝非本机 Origin 跨站访问"})
+            if _ALLOWED_PORT is not None:
+                parsed_origin = urlsplit(origin)
+                origin_port = parsed_origin.port or (443 if parsed_origin.scheme == "https" else 80)
+                if origin_port != _ALLOWED_PORT:
+                    return JSONResponse(
+                        status_code=403,
+                        content={"ok": False, "detail": f"拒绝非当前服务端口 Origin 访问 (期望 {_ALLOWED_PORT})"},
+                    )
+        if _API_TOKEN and request.method.upper() != "OPTIONS":
+            provided = (
+                request.headers.get("x-colab-token")
+                or request.query_params.get("token")
+                or ""
+            ).strip()
+            if not provided or not secrets.compare_digest(provided, _API_TOKEN):
+                return JSONResponse(
+                    status_code=401,
+                    content={"ok": False, "detail": "缺少或无效的本地访问令牌 (X-Colab-Token)"},
+                )
+
+    response = await call_next(request)
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "no-referrer")
+    response.headers.setdefault(
+        "Content-Security-Policy",
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; connect-src 'self' http://127.0.0.1:* http://localhost:*",
+    )
+    return response
 
 
 def _wrap(fn, *args, **kwargs):
@@ -618,6 +661,10 @@ def api_runtime_metrics(req: SessionActionReq, request: Request):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+_ACTIVE_EXEC_LOCK = threading.Lock()
+_ACTIVE_EXEC_CANCELS: dict[str, threading.Event] = {}
+
+
 @app.post("/api/runtimes/reset")
 def api_reset_runtime(req: SessionActionReq, request: Request):
     sn = req.session_name.strip()
@@ -648,9 +695,6 @@ def api_clear_content(req: SessionActionReq, request: Request):
 
 
 # ---------------- 超时安全执行与流式日志推送 ----------------
-
-_ACTIVE_EXEC_LOCK = threading.Lock()
-_ACTIVE_EXEC_CANCELS: dict[str, threading.Event] = {}
 
 
 class ExecStreamReq(BaseModel):
@@ -997,4 +1041,13 @@ if FRONTEND_DIR.exists():
 
 @app.get("/")
 def serve_index():
-    return FileResponse(str(FRONTEND_DIR / "index.html"))
+    index_path = FRONTEND_DIR / "index.html"
+    if _API_TOKEN and index_path.is_file():
+        html = index_path.read_text(encoding="utf-8")
+        meta = f'<meta name="colab-station-token" content="{_API_TOKEN}" />'
+        if "<head>" in html:
+            html = html.replace("<head>", f"<head>\n  {meta}", 1)
+        else:
+            html = meta + "\n" + html
+        return HTMLResponse(content=html, headers={"Cache-Control": "no-store"})
+    return FileResponse(str(index_path))

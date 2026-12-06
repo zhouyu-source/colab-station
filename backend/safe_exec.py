@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import subprocess
@@ -21,10 +22,12 @@ from . import colab_bridge
 from .colab_bridge import COLAB_CONFIG_ROOT, _SYNC_LOCK, adopt_runtime, sync_session_files
 from .settings import build_subprocess_env, load_config, resolve_colab_exe
 
+_log = logging.getLogger(__name__)
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _TUNNEL_URL_RE = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
 _BASH_RC_RE = re.compile(r"(?:^|\n)__COLAB_RC__:(-?\d+)\s*$")
 _TOKEN_REFRESH_MARGIN_SEC = 300.0
+_ORPHAN_KERNEL_IDLE_AGE_SEC = 900.0
 
 
 def _format_remote_error(raw: str, max_len: int = 220) -> str:
@@ -57,8 +60,8 @@ def _format_remote_error(raw: str, max_len: int = 220) -> str:
 def _kill_proc_tree(proc: subprocess.Popen) -> None:
     try:
         proc.kill()
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning("软重置会话 %s 的远端进程清理步骤失败，将继续执行内核销毁: %s", clean, exc)
     if os.name == "nt":
         try:
             subprocess.run(
@@ -141,8 +144,8 @@ def _effective_proxy_url() -> str | None:
         p = str(cfg.get("proxy_url") or "").strip()
         if p:
             return p
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning("软重置会话 %s 的远端进程清理步骤失败，将继续执行内核销毁: %s", clean, exc)
     for k in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"):
         v = str(os.environ.get(k) or "").strip()
         if v:
@@ -167,6 +170,7 @@ class _KernelChannelEntry:
     session_name: str
     channel: str = "default"
     lock: threading.Lock = field(default_factory=threading.Lock)
+    closing: threading.Event = field(default_factory=threading.Event)
     url: str = ""
     token: str = ""
     endpoint: str = ""
@@ -214,11 +218,24 @@ class _PersistentKernelPool:
 
     def invalidate(self, session_name: str) -> None:
         with self._guard:
-            entries = [ent for (sn, _), ent in self._entries.items() if sn == session_name]
-        for ent in entries:
-            with ent.lock:
-                ent.close_ws()
-                ent.kernel_id = None
+            matched = [(k, ent) for k, ent in self._entries.items() if k[0] == session_name]
+        for key, ent in matched:
+            ent.closing.set()
+            if ent.lock.acquire(blocking=False):
+                try:
+                    ent.close_ws()
+                    ent.kernel_id = None
+                    with self._guard:
+                        if self._entries.get(key) is ent:
+                            self._entries.pop(key, None)
+                finally:
+                    ent.lock.release()
+            else:
+                # 若流式任务正持有 ent.lock，立即发内核中断信号并交由循环检测 closing 退出，绝不阻塞
+                try:
+                    self.interrupt(session_name, channel=ent.channel)
+                except Exception:
+                    pass
 
     def prewarm(self, session_name: str, channel: str = "default") -> None:
         """在后台线程静默预热持久 WS 连接，避免首次点击执行时的冷连接延迟。"""
@@ -349,7 +366,8 @@ class _PersistentKernelPool:
         if r_k.status_code in (401, 403):
             raise PermissionError(f"HTTP {r_k.status_code}")
         r_k.raise_for_status()
-        kernels = r_k.json() if isinstance(r_k.json(), list) else []
+        parsed_kernels = r_k.json()
+        kernels = parsed_kernels if isinstance(parsed_kernels, list) else []
 
         by_id = {str(k.get("id")): k for k in kernels if k.get("id")}
         sibling_kids = self._other_channel_kernel_ids(ent.session_name, ent.channel)
@@ -379,13 +397,21 @@ class _PersistentKernelPool:
             chosen_kid = str(new_info["id"])
 
         protected_kids = sibling_kids | {chosen_kid}
-        # 仅清理明确处于 idle 状态的冗余孤立内核，绝不误删网页端或其他任务正在使用的 busy/starting 内核
+        now_ts = time.time()
+
+        def _is_stale_idle(k_item: dict[str, Any]) -> bool:
+            if k_item.get("execution_state") != "idle":
+                return False
+            act_ts = _parse_expires_ts(k_item.get("last_activity"))
+            # 仅清理无活动时间戳或连续空闲超过 15 分钟的孤立内核，避免误杀其他工具/网页刚建好的空闲内核
+            return act_ts <= 0 or (now_ts - act_ts) >= _ORPHAN_KERNEL_IDLE_AGE_SEC
+
         orphans = [
             str(k["id"])
             for k in kernels
             if k.get("id")
             and str(k["id"]) not in protected_kids
-            and k.get("execution_state") == "idle"
+            and _is_stale_idle(k)
         ]
         if len(orphans) > 2:
             self._cleanup_orphan_kernels_bg(base_url, headers, orphans, proxy_url)
@@ -589,6 +615,7 @@ class _PersistentKernelPool:
         stream_completed = False
         sent_execute = False
         with ent.lock:
+            ent.closing.clear()
             last_err = ""
             force_refresh = False
             clear_kernel = False
@@ -640,7 +667,7 @@ class _PersistentKernelPool:
                         finished_during_disconnect = False
 
                         while not (got_idle and got_reply):
-                            if cancel_event is not None and cancel_event.is_set():
+                            if (cancel_event is not None and cancel_event.is_set()) or ent.closing.is_set():
                                 self.interrupt(session_name, channel=channel)
                                 ent.close_ws()
                                 stream_completed = True
@@ -650,7 +677,7 @@ class _PersistentKernelPool:
                                     "returncode": -2,
                                     "cancelled": True,
                                     "elapsed_sec": round(time.time() - t0, 2),
-                                    "message": "已手动停止执行",
+                                    "message": "会话已重置或被手动停止",
                                 }
                                 return
 
@@ -688,6 +715,7 @@ class _PersistentKernelPool:
                                     break
                                 if reconnects < 6 and ent.kernel_id:
                                     reconnects += 1
+                                    time.sleep(min(2.0, 0.4 * reconnects))
                                     try:
                                         re_state = self._reattach_same_kernel(ent)
                                         last_ping_at = time.monotonic()
@@ -821,12 +849,14 @@ class _PersistentKernelPool:
         """在持久 WebSocket 内核连接上执行 Python 代码，返回 (stdout, stderr, rc, attempts)。"""
         ent = self._entry(session_name, channel=channel)
         with ent.lock:
+            ent.closing.clear()
             last_err = ""
             force_refresh = False
             clear_kernel = False
             max_attempts = max(1, int(retries))
 
             for attempt in range(1, max_attempts + 1):
+                had_output = False
                 try:
                     self._connect_ws(ent, force_refresh=force_refresh, clear_kernel=clear_kernel)
                     force_refresh = False
@@ -892,6 +922,8 @@ class _PersistentKernelPool:
                         if mtype == "stream":
                             name = content.get("name")
                             txt = content.get("text") or ""
+                            if txt:
+                                had_output = True
                             if name == "stderr":
                                 stderr_parts.append(txt)
                             else:
@@ -906,6 +938,7 @@ class _PersistentKernelPool:
                                     rc = 1
                             else:
                                 rc = 1
+                                had_output = True
                                 stderr_parts.append(f"{ename}: {evalue}".strip(": "))
                         elif mtype == "status" and content.get("execution_state") == "idle":
                             got_idle = True
@@ -940,7 +973,6 @@ class _PersistentKernelPool:
                         if attempt >= max_attempts:
                             ent.kernel_id = None
                     # 若远端已经产生输出则绝不盲目重跑（避免带副作用命令被重复执行）
-                    had_output = bool(locals().get("stdout_parts") or locals().get("stderr_parts"))
                     if had_output:
                         break
                     if attempt < max_attempts:
@@ -1488,8 +1520,8 @@ def _read_ppid_and_pgid(pid):
             if len(fields) >= 3:
                 ppid = int(fields[1])
                 pgid = int(fields[2])
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning("软重置会话 %s 的远端进程清理步骤失败，将继续执行内核销毁: %s", clean, exc)
     return ppid, pgid
 
 def _read_cmdline(pid):
@@ -1659,8 +1691,8 @@ for pid in all_targets:
             killed_pgids.add(pgid)
         else:
             os.kill(pid, signal.SIGTERM)
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning("软重置会话 %s 的远端进程清理步骤失败，将继续执行内核销毁: %s", clean, exc)
 
 if all_targets:
     time.sleep(0.8)
@@ -1708,8 +1740,8 @@ def reset_runtime_soft(session_name: str) -> dict[str, Any]:
                 if isinstance(payload.get("killed_bg_pids"), list):
                     killed_bg_pids = [int(x) for x in payload["killed_bg_pids"]]
                 break
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning("软重置会话 %s 的远端进程清理步骤失败，将继续执行内核销毁: %s", clean, exc)
 
     # 销毁该运行时上的全部 Jupyter 内核，彻底释放 Python 内存与显存（超时自动重建连接重试）
     proxy_url = _effective_proxy_url()
@@ -1726,7 +1758,8 @@ def reset_runtime_soft(session_name: str) -> dict[str, Any]:
         if rk.status_code in (401, 403):
             raise PermissionError(f"HTTP {rk.status_code}")
         rk.raise_for_status()
-        kernels = rk.json() if isinstance(rk.json(), list) else []
+        parsed_rk = rk.json()
+        kernels = parsed_rk if isinstance(parsed_rk, list) else []
         deleted = 0
         for item in kernels:
             kid = item.get("id")

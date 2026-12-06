@@ -2,7 +2,7 @@
 from PyInstaller.utils.hooks import collect_submodules
 from PyInstaller.utils.hooks import collect_all
 
-datas = [('frontend', 'frontend'), ('backend/ssh_proxy_bridge.py', 'backend')]
+datas = [('frontend', 'frontend'), ('scripts', 'scripts'), ('backend/ssh_proxy_bridge.py', 'backend')]
 binaries = []
 hiddenimports = [
     'pystray._win32',

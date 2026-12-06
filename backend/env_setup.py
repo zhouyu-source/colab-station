@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 import base64
-import importlib.util
+import hashlib
 import io
 import json
+import logging
 import os
 import re
 import shutil
@@ -25,11 +26,15 @@ from .settings import (
     resolve_colab_exe,
     resolve_colab_uv_python,
     resolve_uv_exe,
+    validate_account_name,
 )
 
+_LOGGER = logging.getLogger("colab_station.env_setup")
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 COLAB_CONFIG_ROOT = Path.home() / ".config" / "colab-cli"
+# 固定 colab-ext 下载源；若配置了预期 SHA-256 则强制校验压缩包完整性
 COLAB_EXT_ARCHIVE_URL = "https://github.com/deluxebear/colab-ext/archive/refs/heads/main.zip"
+COLAB_EXT_EXPECTED_SHA256 = ""
 
 _STATIC_LOCK = threading.Lock()
 _STATIC_CACHE: dict[str, Any] | None = None
@@ -125,6 +130,10 @@ def _download_colab_ext(ext_dir: Path, log_cb: Callable[[str], None] | None = No
     req = urllib.request.Request(COLAB_EXT_ARCHIVE_URL, headers={"User-Agent": "ColabStation"})
     with opener.open(req, timeout=30) as resp:
         raw = resp.read()
+    if COLAB_EXT_EXPECTED_SHA256:
+        actual = hashlib.sha256(raw).hexdigest().lower()
+        if actual != COLAB_EXT_EXPECTED_SHA256.lower():
+            raise RuntimeError(f"colab-ext 压缩包 SHA-256 校验不匹配 (got {actual[:16]}...)")
 
     with zipfile.ZipFile(io.BytesIO(raw)) as zf:
         names = zf.namelist()
@@ -171,28 +180,18 @@ def ensure_colab_ext(
     if pth_file.is_file():
         return {"ok": True, "wired": True, "changed": False, "pth": str(pth_file), "site_dir": str(site_dir)}
 
-    inject_path = ext_dir / "colab_ext" / "inject.py"
-    spec = importlib.util.spec_from_file_location("_cs_colab_ext_inject", str(inject_path))
-    if spec is None or spec.loader is None:
-        raise RuntimeError(f"无法加载 {inject_path}")
-    mod = importlib.util.module_from_spec(spec)
-    old_ext_env = os.environ.get("COLAB_EXT_SOURCE")
-    try:
-        spec.loader.exec_module(mod)
-        rep = mod.ensure(site_dir=str(site_dir), copy_source=False, quiet=True)
-    finally:
-        if old_ext_env is None:
-            os.environ.pop("COLAB_EXT_SOURCE", None)
-        else:
-            os.environ["COLAB_EXT_SOURCE"] = old_ext_env
+    # 直接写入受控 .pth（避免在主进程 exec_module 执行外部下载的 inject.py）
+    resolved_ext = str(ext_dir.resolve())
+    pth_content = f"{resolved_ext}\nimport colab_ext_loader\n"
+    pth_file.write_text(pth_content, encoding="utf-8")
 
     if log_cb:
-        log_cb(f"已挂载 colab-ext 多账号与云盘扩展 -> {rep.get('pth') or pth_file}")
+        log_cb(f"已挂载 colab-ext 多账号与云盘扩展 -> {pth_file}")
     return {
         "ok": True,
-        "wired": bool((site_dir / "colab_ext.pth").is_file()),
-        "changed": bool(rep.get("changed")),
-        "pth": str(rep.get("pth") or pth_file),
+        "wired": pth_file.is_file(),
+        "changed": True,
+        "pth": str(pth_file),
         "site_dir": str(site_dir),
     }
 
@@ -587,7 +586,8 @@ class InstallTaskManager:
         timer.daemon = True
         timer.start()
         try:
-            assert proc.stdout is not None
+            if proc.stdout is None:
+                raise RuntimeError(f"{title} 未能捕获输出流")
             for line in proc.stdout:
                 s = line.rstrip()
                 if s:
@@ -713,15 +713,16 @@ def launch_account_login_terminal(account_name: str | None = None, is_new: bool 
     colab_exe = resolve_colab_exe()
     if not colab_exe:
         raise RuntimeError("尚未安装 google-colab-cli，请先一键安装。")
-    ext_res = ensure_colab_ext(colab_exe=colab_exe, allow_download=True)
+    # 登录路径不静默下载远程扩展，缺失时引导用户在「CLI 检测与安装」显式安装
+    ext_res = ensure_colab_ext(colab_exe=colab_exe, allow_download=False)
     if not ext_res.get("wired"):
         raise RuntimeError(
             "检测到当前 google-colab-cli 尚未挂载 colab-ext 多账号扩展，请先在「CLI 检测与安装」中重新执行一键安装。"
         )
     sub = "add" if is_new else "login"
     raw_name = (account_name or "").strip()
-    if raw_name and not _ACCOUNT_NAME_RE.match(raw_name):
-        raise ValueError("账号别名仅支持字母、数字、下划线、点号与连字符（a-zA-Z0-9_.-）")
+    if raw_name:
+        raw_name = validate_account_name(raw_name)
     ps_colab = _ps_single_quote(colab_exe)
     if raw_name:
         ps_name = _ps_single_quote(raw_name)

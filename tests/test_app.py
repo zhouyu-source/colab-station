@@ -774,7 +774,8 @@ def test_state_revision_sync_mechanism():
 
     js = (PROJECT_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
     assert "connectServerEvents" in js
-    assert 'EventSource("/api/events")' in js
+    assert '"/api/events"' in js
+    assert "new EventSource(" in js
     assert "X-Colab-Source" in js
     assert "checkExternalServerSync" in js
     assert "lastStateRevision" in js
@@ -1705,7 +1706,10 @@ def test_soft_reset_and_clear_content_protect_drive(tmp_path: Path, monkeypatch)
     drive_dir.mkdir()
     (drive_dir / "important.txt").write_text("do not delete", encoding="utf-8")
 
-    local_script = safe_exec._CLEAR_CONTENT_REMOTE_SCRIPT.replace('root = "/content"', f"root = {str(fake_content)!r}")
+    assert 'root = "/content"' in safe_exec._CLEAR_CONTENT_REMOTE_SCRIPT
+    local_script = safe_exec._CLEAR_CONTENT_REMOTE_SCRIPT.replace('root = "/content"', f"root = {str(fake_content)!r}", 1)
+    assert local_script != safe_exec._CLEAR_CONTENT_REMOTE_SCRIPT
+    assert f"root = {str(fake_content)!r}" in local_script
     ns: dict = {}
     import io, contextlib
 
@@ -1958,7 +1962,13 @@ def test_powershell_injection_blocked_in_login_and_ssh_terminal(monkeypatch):
     except ValueError as exc:
         assert "账号别名" in str(exc)
 
-    # open_ssh_terminal 使用单引号字面量转义，不会在双引号内展开 $()
+    # open_ssh_terminal 入口直接白名单拦截含 $() 注入的会话名，同时对合法名称使用单引号字面量
+    try:
+        colab_bridge.open_ssh_terminal("sess$(calc)")
+        raise AssertionError("应拒绝非法会话名")
+    except ValueError as exc:
+        assert "会话名称" in str(exc)
+
     captured = {}
 
     def fake_popen(cmd, **kwargs):
@@ -1973,11 +1983,11 @@ def test_powershell_injection_blocked_in_login_and_ssh_terminal(monkeypatch):
         patch("backend.colab_bridge.shutil.which", return_value=None),
         patch("backend.colab_bridge.subprocess.Popen", side_effect=fake_popen),
     ):
-        colab_bridge.open_ssh_terminal("sess$(calc)")
+        colab_bridge.open_ssh_terminal("L4-SAFE")
 
     decoded = base64.b64decode(captured["cmd"][-1]).decode("utf-16-le")
-    assert "'sess$(calc)'" in decoded
-    assert '"sess$(calc)"' not in decoded
+    assert "'L4-SAFE'" in decoded
+    assert '"L4-SAFE"' not in decoded
 
 
 def test_keepalive_uses_isolated_metrics_channel():
@@ -2175,26 +2185,26 @@ def test_atomic_config_save_and_frozen_pip_python_resolution(tmp_path: Path, mon
 def test_local_script_discover_inspect_payload_and_api(tmp_path: Path, monkeypatch):
     from backend import local_scripts
 
-    dist_sh = PROJECT_ROOT / "dist" / "start_qwen4_l4_strata.sh"
-    dist_py = PROJECT_ROOT / "dist" / "start_qwen4_l4_strata.py"
+    builtin_sh = PROJECT_ROOT / "scripts" / "start_qwen4_l4_strata.sh"
+    builtin_py = PROJECT_ROOT / "scripts" / "start_qwen4_l4_strata.py"
 
-    # 若 dist 目录下存在真实脚本，直接验证真实脚本解析结果
-    if dist_sh.is_file() and dist_py.is_file():
-        info_real = local_scripts.inspect_local_script(str(dist_sh))
-        assert Path(info_real["companion_py_path"]).resolve() == dist_py.resolve()
+    # 验证项目内置脚本解析结果
+    if builtin_sh.is_file() and builtin_py.is_file():
+        info_real = local_scripts.inspect_local_script(str(builtin_sh))
+        assert Path(info_real["companion_py_path"]).resolve() == builtin_py.resolve()
         by_flag = {p["flag"]: p for p in info_real["params"]}
         for expected_flag in ("--tunnel", "--model", "--ctx", "--host", "--port", "--vram-reserve-mib", "--vision"):
             assert expected_flag in by_flag
         assert by_flag["--tunnel"]["kind"] == "bool"
         assert by_flag["--tunnel"]["default"] is False
-        assert by_flag["--model"]["default"] == "UD-IQ4_XS"
+        assert by_flag["--model"]["default"] == "UD-IQ4_NL"
         model_sugg = [s["value"] for s in by_flag["--model"]["suggestions"]]
-        assert "UD-IQ4_XS" in model_sugg and "UD-Q4_K_XL" in model_sugg
+        assert model_sugg == ["UD-IQ4_NL", "UD-Q6_K"]
         assert "35B-A3B" not in model_sugg
         assert by_flag["--ctx"]["kind"] == "int"
         assert by_flag["--ctx"]["default"] == 262144
         ctx_sugg = [s["value"] for s in by_flag["--ctx"]["suggestions"]]
-        assert "262144" in ctx_sugg and "524288" in ctx_sugg
+        assert ctx_sugg == ["131072", "196608", "262144"]
         assert by_flag["--port"]["default"] == 18080
         assert by_flag["--vram-reserve-mib"]["default"] == 768
         assert by_flag["--vision"]["kind"] == "choice"
@@ -2452,9 +2462,10 @@ def test_code_review_hardening_fixes(tmp_path: Path, monkeypatch):
                 [
                     {"id": "k-chosen", "execution_state": "idle", "last_activity": "2099-01-01T00:00:05Z"},
                     {"id": "k-busy-web", "execution_state": "busy", "last_activity": "2099-01-01T00:00:04Z"},
-                    {"id": "k-idle-1", "execution_state": "idle", "last_activity": "2099-01-01T00:00:01Z"},
-                    {"id": "k-idle-2", "execution_state": "idle", "last_activity": "2099-01-01T00:00:02Z"},
-                    {"id": "k-idle-3", "execution_state": "idle", "last_activity": "2099-01-01T00:00:03Z"},
+                    {"id": "k-idle-recent", "execution_state": "idle", "last_activity": "2099-01-01T00:00:04Z"},
+                    {"id": "k-idle-1", "execution_state": "idle", "last_activity": "2020-01-01T00:00:01Z"},
+                    {"id": "k-idle-2", "execution_state": "idle", "last_activity": "2020-01-01T00:00:02Z"},
+                    {"id": "k-idle-3", "execution_state": "idle", "last_activity": "2020-01-01T00:00:03Z"},
                 ]
             )
 
@@ -2465,6 +2476,7 @@ def test_code_review_hardening_fixes(tmp_path: Path, monkeypatch):
     kid = pool._select_or_start_kernel(ent, {"url": "https://x.colab.dev", "token": "t"}, None)
     assert kid == "k-chosen"
     assert "k-busy-web" not in cleaned_ids
+    assert "k-idle-recent" not in cleaned_ids
     assert set(cleaned_ids) == {"k-idle-1", "k-idle-2", "k-idle-3"}
 
     # 4. execute_stream 消费者提前弃用（GeneratorExit）时自动 interrupt + 关闭 WS
@@ -2516,6 +2528,142 @@ def test_code_review_hardening_fixes(tmp_path: Path, monkeypatch):
     # 6. local_scripts.build_cli_args 保留 Windows 反斜杠路径
     argv = local_scripts.build_cli_args([], {}, extra_args=r'--path "C:\Users\demo\model.gguf"')
     assert argv == ["--path", r"C:\Users\demo\model.gguf"]
+
+
+def test_second_round_code_review_security_and_stability_fixes(tmp_path: Path, monkeypatch):
+    import pytest
+    from backend import cli, provisioner, safe_exec, server, tunnel_manager
+
+    # C-1: 本地随机令牌鉴权 + 同端口 Origin 校验 + 安全响应头 + 首页 meta 注入
+    server.configure_runtime_security(port=18765, api_token="sec-tok-123")
+    try:
+        client = TestClient(app)
+        assert client.get("/api/settings").status_code == 401
+        assert client.get("/api/settings", headers={"X-Colab-Token": "wrong"}).status_code == 401
+        assert client.get(
+            "/api/settings",
+            headers={"X-Colab-Token": "sec-tok-123", "Origin": "http://127.0.0.1:9999"},
+        ).status_code == 403
+
+        r_ok = client.get(
+            "/api/settings",
+            headers={"X-Colab-Token": "sec-tok-123", "Origin": "http://127.0.0.1:18765"},
+        )
+        assert r_ok.status_code == 200
+        assert r_ok.headers.get("x-content-type-options") == "nosniff"
+        assert r_ok.headers.get("x-frame-options") == "DENY"
+
+        r_idx = client.get("/")
+        assert r_idx.status_code == 200
+        assert 'meta name="colab-station-token" content="sec-tok-123"' in r_idx.text
+        assert "no-store" in (r_idx.headers.get("cache-control") or "")
+    finally:
+        server.configure_runtime_security(port=None, api_token=None)
+
+    # H-1 & H-3: session_name 命令注入与 account_name 路径遍历拦截
+    with pytest.raises(ValueError):
+        settings.validate_session_name("L4 & calc.exe")
+    with pytest.raises(ValueError):
+        tunnel_manager.build_ssh_proxy_command("L4|whoami")
+    with pytest.raises(ValueError):
+        colab_bridge._account_sessions_file("../../etc")
+
+    # H-4: adopt_runtime 指定 endpoint 不存在时必须报错，禁止回落绑定其他实例
+    captured_code = []
+    monkeypatch.setattr(colab_bridge, "_active_account_name", lambda: "acct1")
+    with patch("backend.colab_bridge._run_uv_colab_python", side_effect=lambda code, **kw: captured_code.append(code) or {"adopted": True}):
+        with patch("backend.colab_bridge.sync_session_files"):
+            colab_bridge.adopt_runtime(session_name="L4-SPEC", endpoint="ep-target")
+    assert "服务端未找到指定 endpoint" in captured_code[0]
+
+    # H-5: provisioner 未查到真实硬件时不伪造 matched_target=True
+    mgr = provisioner.ProvisionTaskManager()
+    with (
+        patch("backend.provisioner.colab_bridge.create_runtime", return_value={"created": True, "session_name": "L4-UNVERIFIED"}),
+        patch("backend.provisioner.colab_bridge.list_runtimes", return_value=[]),
+        patch("backend.provisioner.time.sleep", return_value=None),
+    ):
+        snap = mgr.start(
+            session_name="L4-UNVERIFIED",
+            gpu="L4",
+            max_retries=1,
+            mismatch_action="accept",
+            notify_on_success=False,
+        )
+        tid = snap["task_id"]
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            cur = mgr.snapshot(tid)
+            if not cur["running"]:
+                break
+            time.sleep(0.05)
+    assert cur["status"] == "success"
+    assert cur["result"]["matched_target"] is False
+    assert cur["result"]["verified"] is False
+
+    # H-6: invalidate 在 ent.lock 被占用时不阻塞，立即设置 closing 并触发 interrupt
+    pool = safe_exec._PersistentKernelPool()
+    ent = pool._entry("L4-BUSY-LOCK", "default")
+    interrupted = []
+    monkeypatch.setattr(pool, "interrupt", lambda sn, channel="default": interrupted.append((sn, channel)) or True)
+    ent.lock.acquire()
+    try:
+        t0 = time.monotonic()
+        pool.invalidate("L4-BUSY-LOCK")
+        assert time.monotonic() - t0 < 0.5
+        assert ent.closing.is_set()
+        assert interrupted == [("L4-BUSY-LOCK", "default")]
+    finally:
+        ent.lock.release()
+
+    # M-2: CLI 参数值中含 "--json" 不应误判全局 JSON 模式
+    parsed = cli.build_parser().parse_args(["exec", "L4-1", "-c", "echo --json"])
+    assert not getattr(parsed, "json", False)
+
+    # M-6: CLI 读取 GBK 编码本地脚本
+    gbk_script = tmp_path / "cn_gbk.sh"
+    gbk_script.write_bytes("echo 你好世界\n".encode("gb18030"))
+    assert "你好世界" in cli._read_text_auto(gbk_script)
+
+    # M-8: config.json 损坏时自动备份为 .corrupt.*.bak 并返回默认配置
+    bad_cfg = tmp_path / "broken_config.json"
+    bad_cfg.write_text("{broken json", encoding="utf-8")
+    monkeypatch.setattr(settings, "CONFIG_PATH", bad_cfg)
+    loaded = settings.load_config()
+    assert isinstance(loaded, dict)
+    baks = list(tmp_path.glob("broken_config.json.corrupt.*.bak"))
+    assert len(baks) == 1
+
+
+def test_builtin_qwen4_strata_script_bundled_and_fallback():
+    from backend import local_scripts
+
+    builtin_sh = settings.BUILTIN_SCRIPTS_DIR / "start_qwen4_l4_strata.sh"
+    builtin_py = settings.BUILTIN_SCRIPTS_DIR / "start_qwen4_l4_strata.py"
+    assert builtin_sh.is_file()
+    assert builtin_py.is_file()
+
+    # 1. 自动发现包含内置脚本且不会因 dist 同名文件重复列出
+    discovered = local_scripts.discover_local_scripts()
+    matches = [d for d in discovered if d["script_name"] == "start_qwen4_l4_strata.sh"]
+    assert len(matches) == 1
+    assert matches[0]["builtin"] is True
+    assert matches[0]["companion_py_name"] == "start_qwen4_l4_strata.py"
+
+    # 2. 模拟单文件 EXE 重启后旧 _MEIPASS 路径失效，应自动回退至当前 BUILTIN_SCRIPTS_DIR
+    stale_sh = r"C:\Users\demo\AppData\Local\Temp\_MEI99999\scripts\start_qwen4_l4_strata.sh"
+    stale_py = r"C:\Users\demo\AppData\Local\Temp\_MEI99999\scripts\start_qwen4_l4_strata.py"
+    info = local_scripts.inspect_local_script(stale_sh, stale_py)
+    assert Path(info["script_path"]).resolve() == builtin_sh.resolve()
+    assert Path(info["companion_py_path"]).resolve() == builtin_py.resolve()
+    flags = {p["flag"] for p in info["params"]}
+    assert {"--model", "--ctx", "--tunnel", "--vision", "--hf-token", "--api-key"}.issubset(flags)
+
+    # 3. 默认预设中包含内置 Qwen4 脚本条目
+    ids = {p["id"] for p in settings.DEFAULT_PRESET_SCRIPTS}
+    assert "preset_qwen4_l4_strata" in ids
+
+
 
 
 

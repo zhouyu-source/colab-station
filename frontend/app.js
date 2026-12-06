@@ -41,10 +41,18 @@ const LS_LAST_TAB = "colab_station_last_tab";
 
 /* ==================== 基础工具 ==================== */
 
+function getApiToken() {
+  const meta = document.querySelector('meta[name="colab-station-token"]');
+  return meta ? String(meta.getAttribute("content") || "").trim() : "";
+}
+
 async function api(path, method = "GET", body = null, timeoutMs = 90000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
-  const opts = { method, headers: { "X-Colab-Source": "ui" }, signal: controller.signal };
+  const headers = { "X-Colab-Source": "ui" };
+  const apiToken = getApiToken();
+  if (apiToken) headers["X-Colab-Token"] = apiToken;
+  const opts = { method, headers, signal: controller.signal };
   if (body !== null) {
     opts.headers["Content-Type"] = "application/json";
     opts.body = JSON.stringify(body);
@@ -473,7 +481,9 @@ function connectServerEvents() {
     globalState.eventSource = null;
   }
 
-  const es = new EventSource("/api/events");
+  const apiToken = getApiToken();
+  const eventsUrl = apiToken ? `/api/events?token=${encodeURIComponent(apiToken)}` : "/api/events";
+  const es = new EventSource(eventsUrl);
   globalState.eventSource = es;
 
   es.onerror = () => {
@@ -2682,12 +2692,15 @@ async function runConsoleSync() {
           extra_args: activeLs.extra_args || "",
         };
       }
+      const streamHeaders = {
+        "Content-Type": "application/json",
+        "X-Colab-Source": "ui",
+      };
+      const apiToken = getApiToken();
+      if (apiToken) streamHeaders["X-Colab-Token"] = apiToken;
       const resp = await fetch("/api/exec/stream", {
         method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Colab-Source": "ui",
-        },
+        headers: streamHeaders,
         body: JSON.stringify(reqBody),
         signal: controller.signal,
       });
@@ -3266,6 +3279,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       pollAllRuntimeMetrics(false);
     }
     if (!document.hidden) {
+      if (!globalState.eventSource || globalState.eventSource.readyState === EventSource.CLOSED) {
+        connectServerEvents();
+      }
       checkExternalServerSync();
     }
   });

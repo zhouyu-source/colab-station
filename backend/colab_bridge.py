@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -23,7 +24,11 @@ from .settings import (
     resolve_colab_exe,
     resolve_colab_uv_python,
     resolve_ssh_proxy_bridge,
+    validate_account_name,
+    validate_session_name,
 )
+
+_log = logging.getLogger(__name__)
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 COLAB_CONFIG_ROOT = Path.home() / ".config" / "colab-cli"
@@ -238,11 +243,21 @@ def _merge_session_records(
     return merged
 
 
+def _account_sessions_file(account: str) -> Path:
+    """安全构造账号级 sessions.json 路径，防止账号名路径遍历跳出配置根目录。"""
+    clean_acc = validate_account_name(account)
+    root_resolved = COLAB_CONFIG_ROOT.resolve()
+    target = (COLAB_CONFIG_ROOT / "accounts" / clean_acc / "sessions.json").resolve()
+    if not target.is_relative_to(root_resolved):
+        raise ValueError(f"非法的账号路径: {account!r}")
+    return target
+
+
 def sync_session_files(session_name: str | None = None, account: str | None = None) -> None:
     """双向同步 ~/.config/colab-cli/sessions.json 与 accounts/<account>/sessions.json，消除会话割裂（线程安全）。"""
     acc = account or _active_account_name()
     root_file = COLAB_CONFIG_ROOT / "sessions.json"
-    acct_file = COLAB_CONFIG_ROOT / "accounts" / acc / "sessions.json"
+    acct_file = _account_sessions_file(acc)
 
     with _SYNC_LOCK:
         acct_file.parent.mkdir(parents=True, exist_ok=True)
@@ -330,17 +345,16 @@ def list_accounts() -> list[dict[str, Any]]:
 
 def switch_account(account_name: str) -> dict[str, Any]:
     """切换当前激活的 Google Colab 账号。"""
-    rc, out, err = _run_colab(["account", "use", account_name], timeout=15)
+    clean = validate_account_name(account_name)
+    rc, out, err = _run_colab(["account", "use", clean], timeout=15)
     if rc != 0:
-        raise RuntimeError(err or out or f"切换账号 {account_name} 失败")
-    return {"switched": True, "account": account_name, "output": out}
+        raise RuntimeError(err or out or f"切换账号 {clean} 失败")
+    return {"switched": True, "account": clean, "output": out}
 
 
 def remove_account(account_name: str, force: bool = True) -> dict[str, Any]:
     """删除指定的 Google Colab 账号配置。"""
-    clean = account_name.strip()
-    if not clean:
-        raise ValueError("账号名称不能为空")
+    clean = validate_account_name(account_name)
     args = ["account", "remove", clean]
     if force:
         args.append("--force")
@@ -380,8 +394,8 @@ print(json.dumps(data or {}))
             "eligible_tpus": eligible_tpus,
             "raw": "\n".join(raw_lines),
         }
-    except Exception:
-        pass
+    except Exception as exc:
+        _log.warning("调用 /tun/m/ccu-info 失败，回落到 `colab usage`: %s", exc)
 
     rc, out, err = _run_colab(["usage"], timeout=20)
     if rc != 0:
@@ -629,26 +643,27 @@ print(json.dumps({{"switched": True, "runtime_type": {clean_type!r}, "kernel_id"
 
 def stop_runtime(session_name: str) -> dict[str, Any]:
     """停止指定命名运行时并同时清理根与当前账号双端 sessions.json，避免同步复活死会话。"""
-    rc, out, err = _run_colab(["stop", "-s", session_name], timeout=45)
+    clean_sess = validate_session_name(session_name)
+    rc, out, err = _run_colab(["stop", "-s", clean_sess], timeout=45)
     if rc != 0:
-        raise RuntimeError(err or out or f"停止会话 {session_name} 失败")
+        raise RuntimeError(err or out or f"停止会话 {clean_sess} 失败")
 
     acc = _active_account_name()
     targets = [
         COLAB_CONFIG_ROOT / "sessions.json",
-        COLAB_CONFIG_ROOT / "accounts" / acc / "sessions.json",
+        _account_sessions_file(acc),
     ]
     with _SYNC_LOCK:
         for target_file in targets:
             if target_file.exists():
                 try:
                     d = json.loads(target_file.read_text(encoding="utf-8"))
-                    if isinstance(d, dict) and session_name in d:
-                        del d[session_name]
+                    if isinstance(d, dict) and clean_sess in d:
+                        del d[clean_sess]
                         _atomic_write_text(target_file, json.dumps(d, indent=2))
-                except Exception:
-                    pass
-    return {"stopped": True, "session_name": session_name, "output": out}
+                except Exception as exc:
+                    _log.warning("清理本地会话文件 %s 失败: %s", target_file, exc)
+    return {"stopped": True, "session_name": clean_sess, "output": out}
 
 
 def _run_uv_colab_python(code: str, timeout: int = 35) -> dict[str, Any]:
@@ -673,6 +688,7 @@ def adopt_runtime(
     gpu: str | None = None,
 ) -> dict[str, Any]:
     """认领服务端活跃运行时（如网页端或 colab-playground 启动的实例），写入并同步双端 sessions.json。"""
+    session_name = validate_session_name(session_name)
     acc = _active_account_name()
     code = f"""
 import json
@@ -702,6 +718,8 @@ if target_ep:
         if a.endpoint == target_ep:
             chosen = a
             break
+    if chosen is None:
+        raise RuntimeError(f"服务端未找到指定 endpoint ({{target_ep}}) 对应的活跃运行时")
 if chosen is None and target_gpu:
     for a in assignments:
         if target_gpu.upper() in _enum_str(a.accelerator, "NONE").upper():
@@ -848,9 +866,7 @@ def open_ssh_terminal(session_name: str) -> dict[str, Any]:
     bridge = resolve_ssh_proxy_bridge()
     ssh_exe = shutil.which("ssh")
     env = build_subprocess_env()
-    safe_sess = str(session_name or "").strip()
-    if not safe_sess:
-        raise ValueError("会话名称不能为空")
+    safe_sess = validate_session_name(session_name)
     ps_sess = _ps_single_quote(safe_sess)
     if ssh_exe:
         from .tunnel_manager import tunnel_manager

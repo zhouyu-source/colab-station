@@ -13,7 +13,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Callable
 
-from .settings import APP_ROOT
+from .settings import APP_ROOT, BUILTIN_SCRIPTS_DIR
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _MAX_SCRIPT_BYTES = 5 * 1024 * 1024  # 单脚本最大 5 MiB，防止误选超大二进制文件
@@ -30,9 +30,9 @@ def set_file_dialog_handler(handler: Callable[[str, str], str | None] | None) ->
 
 
 def _default_search_dirs() -> list[Path]:
-    """返回默认扫描本地脚本的候选目录（优先 dist 与应用根目录，去重保序）。"""
+    """返回默认扫描本地脚本的候选目录（优先内置 scripts、外部 scripts/dist 与应用根目录，去重保序）。"""
     dirs: list[Path] = []
-    for cand in (APP_ROOT / "dist", APP_ROOT):
+    for cand in (BUILTIN_SCRIPTS_DIR, APP_ROOT / "scripts", APP_ROOT / "dist", APP_ROOT):
         try:
             resolved = cand.resolve()
         except OSError:
@@ -40,6 +40,19 @@ def _default_search_dirs() -> list[Path]:
         if resolved.is_dir() and resolved not in dirs:
             dirs.append(resolved)
     return dirs
+
+
+def _resolve_script_file(raw_path: str) -> Path | None:
+    """解析本地脚本路径；若不存在（如单文件 EXE 重启后旧 _MEIPASS 路径失效），自动回落到内置 scripts 目录。"""
+    p = Path(raw_path).expanduser()
+    if p.is_file():
+        return p.resolve()
+    name = p.name
+    if name:
+        builtin_cand = BUILTIN_SCRIPTS_DIR / name
+        if builtin_cand.is_file():
+            return builtin_cand.resolve()
+    return None
 
 
 def find_companion_py(sh_path: Path) -> Path | None:
@@ -155,7 +168,13 @@ def _extract_suggestions(
         items.append({"value": sval, "label": label or sval})
 
     if kind == "int" and ("ctx" in flag.lower() or "context" in flag.lower()):
-        presets = [65536, 131072, 262144, 524288]
+        # 优先解析 help 文本中显式列出的上下文长度数值（>= 4096），否则使用默认常用档位
+        help_nums = sorted({
+            int(m.group(0))
+            for m in re.finditer(r"\b\d{4,7}\b", help_text)
+            if int(m.group(0)) >= 4096
+        })
+        presets = help_nums if len(help_nums) >= 2 else [131072, 196608, 262144]
         if isinstance(default_val, int) and default_val > 0 and default_val not in presets:
             presets.append(default_val)
             presets.sort()
@@ -326,10 +345,10 @@ def inspect_local_script(
     raw = str(script_path or "").strip()
     if not raw:
         raise ValueError("本地脚本路径不能为空")
-    p = Path(raw).expanduser()
-    if not p.is_file():
+    resolved_p = _resolve_script_file(raw)
+    if resolved_p is None:
         raise FileNotFoundError(f"未找到本地脚本文件: {raw}")
-    p = p.resolve()
+    p = resolved_p
     suffix = p.suffix.lower()
     if suffix not in (".sh", ".py"):
         raise ValueError("仅支持导入 .sh 或 .py 本地脚本文件")
@@ -337,12 +356,12 @@ def inspect_local_script(
     comp_path: Path | None = None
     raw_comp = str(companion_py_path or "").strip()
     if raw_comp:
-        cp = Path(raw_comp).expanduser()
-        if not cp.is_file():
+        resolved_cp = _resolve_script_file(raw_comp)
+        if resolved_cp is None:
             raise FileNotFoundError(f"未找到配套 Python 文件: {raw_comp}")
-        if cp.suffix.lower() != ".py":
+        if resolved_cp.suffix.lower() != ".py":
             raise ValueError("配套脚本必须为 .py 文件")
-        comp_path = cp.resolve()
+        comp_path = resolved_cp
     elif suffix == ".sh":
         comp_path = find_companion_py(p)
 
@@ -373,24 +392,29 @@ def inspect_local_script(
 
 
 def discover_local_scripts() -> list[dict[str, Any]]:
-    """自动扫描应用目录与 dist 目录中的本地 .sh / .py 脚本并智能配对。"""
+    """自动扫描内置 scripts、应用目录与 dist 目录中的本地 .sh / .py 脚本并智能配对（同名优先内置）。"""
     found: list[dict[str, Any]] = []
     seen_files: set[Path] = set()
+    seen_names: set[str] = set()
     paired_pys: set[Path] = set()
+    builtin_root = BUILTIN_SCRIPTS_DIR.resolve() if BUILTIN_SCRIPTS_DIR.is_dir() else None
 
     for base_dir in _default_search_dirs():
         # 第一轮优先收集 .sh 并配对同目录 .py
         for sh_file in sorted(base_dir.glob("*.sh")):
             r_sh = sh_file.resolve()
-            if r_sh in seen_files:
+            if r_sh in seen_files or r_sh.name.lower() in seen_names:
                 continue
             seen_files.add(r_sh)
+            seen_names.add(r_sh.name.lower())
             comp = find_companion_py(r_sh)
             if comp is not None:
                 paired_pys.add(comp)
+                seen_names.add(comp.name.lower())
             try:
                 info = inspect_local_script(str(r_sh), str(comp) if comp else None)
                 info["param_count"] = len(info.get("params") or [])
+                info["builtin"] = bool(builtin_root and r_sh.is_relative_to(builtin_root))
                 found.append(info)
             except Exception:
                 continue
@@ -398,12 +422,19 @@ def discover_local_scripts() -> list[dict[str, Any]]:
         # 第二轮收集独立的 .py 脚本（排除已配对的和项目入口文件）
         for py_file in sorted(base_dir.glob("*.py")):
             r_py = py_file.resolve()
-            if r_py in seen_files or r_py in paired_pys or r_py.name.lower() in _BUILTIN_PROJECT_PY:
+            if (
+                r_py in seen_files
+                or r_py in paired_pys
+                or r_py.name.lower() in _BUILTIN_PROJECT_PY
+                or r_py.name.lower() in seen_names
+            ):
                 continue
             seen_files.add(r_py)
+            seen_names.add(r_py.name.lower())
             try:
                 info = inspect_local_script(str(r_py))
                 info["param_count"] = len(info.get("params") or [])
+                info["builtin"] = bool(builtin_root and r_py.is_relative_to(builtin_root))
                 found.append(info)
             except Exception:
                 continue

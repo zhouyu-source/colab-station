@@ -7,6 +7,7 @@ from __future__ import annotations
 import argparse
 import ctypes
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -56,8 +57,8 @@ import uvicorn
 from backend.app_icon import build_lightning_icon_image, ensure_app_icons
 from backend.keepalive import keepalive_manager
 from backend.safe_exec import close_all_kernels
-from backend.server import app, set_window_action_handler
-from backend.settings import load_config
+from backend.server import app, configure_runtime_security, set_window_action_handler
+from backend.settings import load_config, write_runtime_token
 from backend.tunnel_manager import tunnel_manager
 
 
@@ -72,11 +73,13 @@ def _pick_port(preferred: int = 18765) -> int:
     return 18765
 
 
-def _wait_server_ready(url: str, timeout: float = 12.0) -> bool:
+def _wait_server_ready(url: str, api_token: str | None = None, timeout: float = 12.0) -> bool:
     deadline = time.time() + timeout
+    headers = {"X-Colab-Token": api_token} if api_token else {}
     while time.time() < deadline:
         try:
-            with urllib.request.urlopen(f"{url}/api/settings", timeout=1.5) as r:
+            req = urllib.request.Request(f"{url}/api/settings", headers=headers, method="GET")
+            with urllib.request.urlopen(req, timeout=1.5) as r:
                 if r.status == 200:
                     return True
         except Exception:
@@ -103,6 +106,9 @@ def main() -> None:
 
     port = _pick_port(args.port)
     url = f"http://127.0.0.1:{port}"
+    api_token = secrets.token_urlsafe(32)
+    configure_runtime_security(port=port, api_token=api_token)
+    write_runtime_token(api_token, port)
 
     # log_config=None 彻底避免 pythonw.exe 下 uvicorn 默认日志配置触发 isatty() 异常
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_config=None, access_log=False)
@@ -118,7 +124,7 @@ def main() -> None:
     t = threading.Thread(target=_run_server, daemon=True)
     t.start()
 
-    if not _wait_server_ready(url, timeout=12.0):
+    if not _wait_server_ready(url, api_token=api_token, timeout=12.0):
         detail = server_err[0] if server_err else f"本地服务未能启动: {url}"
         raise RuntimeError(detail)
 
@@ -169,7 +175,8 @@ def main() -> None:
                     pass
 
             def _exit_from_tray(icon=None, item=None) -> None:
-                tray_state["force_exit"] = True
+                with tray_lock:
+                    tray_state["force_exit"] = True
                 _stop_tray()
                 try:
                     win.destroy()
@@ -200,7 +207,9 @@ def main() -> None:
             set_window_action_handler(_handle_window_action)
 
             def _on_closing() -> bool:
-                if tray_state.get("force_exit"):
+                with tray_lock:
+                    force_exit = bool(tray_state.get("force_exit"))
+                if force_exit:
                     return True
                 action = load_config().get("close_action", "ask")
                 if action == "tray":

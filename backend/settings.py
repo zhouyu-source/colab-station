@@ -4,16 +4,77 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
+import re
 import shutil
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
 
+_LOGGER = logging.getLogger("colab_station.settings")
 _CONFIG_LOCK = threading.RLock()
+_SAFE_IDENT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+
+
+def validate_session_name(session_name: str) -> str:
+    """统一校验会话名称白名单，防 SSH ProxyCommand 命令注入与路径异常。"""
+    clean = str(session_name or "").strip()
+    if not clean or ".." in clean or not _SAFE_IDENT_RE.match(clean):
+        raise ValueError("会话名称仅支持 1-64 位字母、数字、下划线、点号与连字符，且不能包含 '..'")
+    return clean
+
+
+def validate_account_name(account_name: str) -> str:
+    """统一校验账号别名白名单，防止 accounts/<acc>/sessions.json 路径遍历。"""
+    clean = str(account_name or "").strip()
+    if not clean or clean in (".", "..") or ".." in clean or not _SAFE_IDENT_RE.match(clean):
+        raise ValueError("账号别名仅支持 1-64 位字母、数字、下划线、点号与连字符，且不能包含 '..'")
+    return clean
+
+
+def get_runtime_token_path() -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local")) / "ColabStation"
+    base.mkdir(parents=True, exist_ok=True)
+    return base / ".runtime_token"
+
+
+def write_runtime_token(token: str, port: int) -> Path:
+    """将当前运行实例的随机 API 令牌与端口写入用户私有目录，供本机 CLI 自动认证。"""
+    path = get_runtime_token_path()
+    payload = json.dumps({"token": token, "port": int(port), "pid": os.getpid()}, ensure_ascii=False)
+    fd, tmp_name = tempfile.mkstemp(prefix=".runtime_token.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fp:
+            fp.write(payload)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+    return path
+
+
+def read_runtime_token(port: int | None = None) -> str:
+    """读取本机运行中的 Colab Station 随机 API 令牌（可选按端口匹配）。"""
+    path = get_runtime_token_path()
+    if not path.is_file():
+        return ""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return ""
+        if port is not None and data.get("port") and int(data["port"]) != int(port):
+            return ""
+        return str(data.get("token") or "").strip()
+    except Exception:
+        return ""
 
 
 def _resolve_runtime_roots() -> tuple[Path, Path]:
@@ -37,6 +98,7 @@ def _resolve_runtime_roots() -> tuple[Path, Path]:
 
 RESOURCE_ROOT, APP_ROOT = _resolve_runtime_roots()
 FRONTEND_DIR = RESOURCE_ROOT / "frontend"
+BUILTIN_SCRIPTS_DIR = RESOURCE_ROOT / "scripts"
 CONFIG_PATH = APP_ROOT / "config.json"
 
 DEFAULT_PRESET_SCRIPTS: list[dict[str, Any]] = [
@@ -57,6 +119,20 @@ DEFAULT_PRESET_SCRIPTS: list[dict[str, Any]] = [
         "command": "ls -la /content && ls -la /content/drive/MyDrive 2>&1 || true",
         "log_path": "/tmp/colab_drive_ls.log",
         "mount_drive_first": False,
+    },
+    {
+        "id": "preset_qwen4_l4_strata",
+        "name": "Qwen4-35B-A3B 一键部署 (L4 · PolyStrata)",
+        "description": "内置脚本：在 L4 GPU 上极速部署 Qwen4-35B-A3B (CUDA 13 · 256K 上下文 · OpenAI/Anthropic 双协议)",
+        "language": "bash",
+        "command": "bash start_qwen4_l4_strata.sh",
+        "log_path": "/tmp/qwen4_strata_server.log",
+        "mount_drive_first": False,
+        "source_type": "local_script",
+        "local_script_path": str(BUILTIN_SCRIPTS_DIR / "start_qwen4_l4_strata.sh"),
+        "companion_py_path": str(BUILTIN_SCRIPTS_DIR / "start_qwen4_l4_strata.py"),
+        "script_args": {},
+        "extra_args": "",
     },
 ]
 
@@ -155,8 +231,17 @@ def load_config() -> dict[str, Any]:
                     for key in DEFAULT_CONFIG:
                         if key in saved:
                             cfg[key] = saved[key]
-            except Exception:
-                pass
+                else:
+                    raise ValueError("config.json 根节点不是对象")
+            except Exception as exc:
+                # 损坏时自动备份原文件，避免下次保存静默覆盖导致用户自定义指令永久丢失
+                try:
+                    bak = CONFIG_PATH.with_name(f"{CONFIG_PATH.name}.corrupt.{int(time.time())}.bak")
+                    if not bak.exists():
+                        shutil.copy2(CONFIG_PATH, bak)
+                    _LOGGER.warning("config.json 解析失败 (%s)，已备份至 %s 并回落默认配置", exc, bak)
+                except Exception:
+                    _LOGGER.warning("config.json 解析失败 (%s)，已回落默认配置", exc)
         if cfg.get("theme") not in ("dark", "light"):
             cfg["theme"] = "light"
         if cfg.get("close_action") not in ("ask", "tray", "exit"):
@@ -202,7 +287,8 @@ def save_config(updates: dict[str, Any]) -> dict[str, Any]:
 def upsert_forward_preset(preset: dict[str, Any]) -> list[dict[str, Any]]:
     """新增或更新一条常用端口转发配置并保存。"""
     norm = _normalize_forward_preset(preset, strict=True)
-    assert norm is not None
+    if norm is None:
+        raise ValueError("端口转发预设参数无效")
     with _CONFIG_LOCK:
         cfg = load_config()
         items: list[dict[str, Any]] = list(cfg["forward_presets"])

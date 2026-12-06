@@ -33,8 +33,8 @@ def install_ssh_compat_patches() -> None:
 
             _wrapped_connect._colab_station_suppress_origin = True  # type: ignore[attr-defined]
             websocket.WebSocket.connect = _wrapped_connect  # type: ignore[method-assign]
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[ssh_proxy_bridge] 注入 websocket suppress_origin 补丁失败: {exc}", file=sys.stderr)
 
     try:
         from colab_cli.commands import ssh as colab_ssh
@@ -63,8 +63,8 @@ def install_ssh_compat_patches() -> None:
 
             _wrapped_proxy_command._colab_station_patched = True  # type: ignore[attr-defined]
             colab_ssh._proxy_command = _wrapped_proxy_command
-    except Exception:
-        pass
+    except Exception as exc:
+        print(f"[ssh_proxy_bridge] 注入 colab_cli ProxyCommand 补丁失败: {exc}", file=sys.stderr)
 
 
 def main(argv: list[str] | None = None) -> int:
