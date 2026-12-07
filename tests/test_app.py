@@ -1121,11 +1121,12 @@ def test_custom_forward_presets_crud_and_ui(tmp_path: Path, monkeypatch):
     monkeypatch.setattr(settings, "CONFIG_PATH", tmp_path / "config.json")
     client = TestClient(app)
 
-    # 1. 默认配置包含 5 条常用端口配置
+    # 1. 默认配置包含 6 条常用端口配置（含默认 18080 -> 18080 与 8188 -> 18188）
     r_list = client.get("/api/forward-presets")
     assert r_list.status_code == 200
     items = r_list.json()["data"]
-    assert len(items) == 5
+    assert len(items) == 6
+    assert any(p["remote_port"] == 18080 and p["local_port"] == 18080 for p in items)
     assert any(p["remote_port"] == 8188 and p["local_port"] == 18188 for p in items)
 
     # 2. 添加自定义端口转发配置（备注、远端端口、本地端口）
@@ -1170,6 +1171,8 @@ def test_custom_forward_presets_crud_and_ui(tmp_path: Path, monkeypatch):
         assert dom_id in html
         assert dom_id in js
     assert "/api/forward-presets" in js
+    assert "pendingForwards" in js
+    assert "创建中..." in js
     assert ".quick-port-chip" in css
 
 
@@ -2662,6 +2665,29 @@ def test_builtin_qwen4_strata_script_bundled_and_fallback():
     # 3. 默认预设中包含内置 Qwen4 脚本条目
     ids = {p["id"] for p in settings.DEFAULT_PRESET_SCRIPTS}
     assert "preset_qwen4_l4_strata" in ids
+
+
+def test_local_script_override_command_respects_console_edits():
+    from backend import local_scripts
+
+    builtin_sh = settings.BUILTIN_SCRIPTS_DIR / "start_qwen4_l4_strata.sh"
+    built = local_scripts.build_local_script_exec_payload(
+        str(builtin_sh),
+        script_args={"--model": "UD-Q6_K", "--hf-token": "hf_demo", "--api-key": "sk-demo"},
+        override_command="bash start_qwen4_l4_strata.sh --model UD-IQ4_XS --hf-token hf_demo --api-key sk-demo",
+    )
+    assert built["cli_args"] == ["--model", "UD-IQ4_XS", "--hf-token", "hf_demo", "--api-key", "sk-demo"]
+    assert "UD-IQ4_XS" in built["py_payload"]
+    assert "UD-Q6_K" not in built["py_payload"]
+
+    # 用户把命令删空参数只保留脚本名时，同样应覆盖掉旧的 script_args
+    built_bare = local_scripts.build_local_script_exec_payload(
+        str(builtin_sh),
+        script_args={"--model": "UD-Q6_K"},
+        override_command="bash start_qwen4_l4_strata.sh",
+    )
+    assert built_bare["cli_args"] == []
+
 
 
 

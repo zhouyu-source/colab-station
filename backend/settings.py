@@ -137,6 +137,7 @@ DEFAULT_PRESET_SCRIPTS: list[dict[str, Any]] = [
 ]
 
 DEFAULT_FORWARD_PRESETS: list[dict[str, Any]] = [
+    {"id": "fw_18080", "note": "Qwen4 / PolyStrata", "remote_port": 18080, "local_port": 18080},
     {"id": "fw_8188", "note": "", "remote_port": 8188, "local_port": 18188},
     {"id": "fw_7860", "note": "Gradio", "remote_port": 7860, "local_port": 17860},
     {"id": "fw_8888", "note": "Jupyter", "remote_port": 8888, "local_port": 18888},

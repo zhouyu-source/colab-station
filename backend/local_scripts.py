@@ -577,11 +577,28 @@ def _rewrite_sh_companion_path(sh_content: str, py_name: str, remote_py_path: st
     return pattern.sub(_repl, sh_content)
 
 
+def extract_override_cli_args(override_command: str, script_name: str) -> list[str] | None:
+    """从用户手动编辑后的控制台命令行中提取紧跟在脚本文件名后的 CLI 参数列表。"""
+    clean_cmd = str(override_command or "").strip()
+    if not clean_cmd or not script_name:
+        return None
+    try:
+        tokens = shlex.split(clean_cmd, posix=True)
+    except ValueError:
+        tokens = clean_cmd.split()
+    target = script_name.lower()
+    for idx, tok in enumerate(tokens):
+        if Path(tok.replace("\\", "/")).name.lower() == target:
+            return tokens[idx + 1 :]
+    return None
+
+
 def build_local_script_exec_payload(
     local_script_path: str,
     companion_py_path: str | None = None,
     script_args: dict[str, Any] | None = None,
     extra_args: str = "",
+    override_command: str = "",
 ) -> dict[str, Any]:
     """
     读取本地 .sh / .py 脚本并生成远端同步落盘 + 流式执行的 Python 代码。
@@ -596,7 +613,11 @@ def build_local_script_exec_payload(
         if size > _MAX_SCRIPT_BYTES:
             raise ValueError(f"本地脚本 {check_p.name} 体积过大 ({size} 字节)，上限为 5 MB")
 
-    cli_args = build_cli_args(info["params"], script_args=script_args, extra_args=extra_args)
+    override_argv = extract_override_cli_args(override_command, main_path.name) if override_command else None
+    if override_argv is not None:
+        cli_args = override_argv
+    else:
+        cli_args = build_cli_args(info["params"], script_args=script_args, extra_args=extra_args)
 
     digest = hashlib.sha1(str(main_path).encode("utf-8")).hexdigest()[:8]
     safe_stem = re.sub(r"[^A-Za-z0-9_.-]", "_", main_path.stem)[:40] or "script"

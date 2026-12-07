@@ -31,6 +31,7 @@ let globalState = {
   installPollErrors: 0,
   provisionPollErrors: 0,
   sseReconnectTimer: null,
+  pendingForwards: [],
 };
 
 const AUTO_REFRESH_MS = 60000;
@@ -775,18 +776,7 @@ function renderOverview(data) {
   }
   syncMetricsPollingForRuntimes(runtimes);
 
-  const fwBadge = document.getElementById("forward-count-badge");
-  if (fwBadge) fwBadge.textContent = `${forwards.length} 条`;
-  const fwEl = document.getElementById("forwards-list");
-  if (!forwards.length) {
-    fwEl.innerHTML = emptyState(
-      "plug",
-      "",
-      "暂无端口转发。在运行时卡片点击「转发端口」即可将远端服务映射到本地 127.0.0.1。"
-    );
-  } else {
-    fwEl.innerHTML = forwards.map((fw) => renderForwardCard(fw)).join("");
-  }
+  renderForwardsList(forwards);
 
   const sel = document.getElementById("console-session-select");
   const prev = sel.value;
@@ -821,7 +811,56 @@ function renderOverview(data) {
   }
 }
 
+function renderForwardsList(serverForwards = null) {
+  const realForwards = Array.isArray(serverForwards)
+    ? serverForwards
+    : (globalState.overview && Array.isArray(globalState.overview.forwards) ? globalState.overview.forwards : []);
+  const realPorts = new Set(realForwards.map((f) => Number(f.local_port)));
+  const pending = (globalState.pendingForwards || []).filter((p) => !realPorts.has(Number(p.local_port)));
+  const allForwards = [...pending, ...realForwards];
+
+  const fwBadge = document.getElementById("forward-count-badge");
+  if (fwBadge) {
+    fwBadge.textContent = pending.length
+      ? `${allForwards.length} 条（${pending.length} 创建中）`
+      : `${allForwards.length} 条`;
+  }
+  const fwEl = document.getElementById("forwards-list");
+  if (!fwEl) return;
+  if (!allForwards.length) {
+    fwEl.innerHTML = emptyState(
+      "plug",
+      "",
+      "暂无端口转发。在运行时卡片点击「转发端口」即可将远端服务映射到本地 127.0.0.1。"
+    );
+  } else {
+    fwEl.innerHTML = allForwards.map((fw) => renderForwardCard(fw)).join("");
+  }
+}
+
 function renderForwardCard(fw) {
+  if (fw.pending) {
+    return `
+      <div class="runtime-card" style="border-style:dashed;opacity:0.92;">
+        <div class="runtime-card-top">
+          <div class="runtime-main">
+            <div class="gpu-chip g-cpu">${icon("plug", "ic-lg")}</div>
+            <div>
+              <div class="runtime-title">
+                <span>${escapeHtml(fw.local_url)}</span>
+                <span class="muted" style="font-weight:500;">→ ${escapeHtml(fw.session_name)} :${escapeHtml(fw.remote_port)}</span>
+              </div>
+              <div class="runtime-sub">本机端口 ${escapeHtml(fw.local_port)} · 远端端口 ${escapeHtml(fw.remote_port)} · 正在建立 SSH 隧道，请稍候...</div>
+            </div>
+          </div>
+          <div class="btn-group">
+            <span class="status-dot is-warn"><span class="spinner" style="width:11px;height:11px;border-width:2px;margin-right:4px;vertical-align:-1px;"></span>创建中...</span>
+            <button class="btn btn-sm btn-secondary" disabled>${icon("external")}打开</button>
+            <button class="btn btn-sm btn-secondary" disabled>${icon("copy")}复制</button>
+          </div>
+        </div>
+      </div>`;
+  }
   const state = fw.listening ? "is-ok" : fw.alive ? "is-warn" : "is-err";
   const stateText = fw.listening ? "监听中" : fw.alive ? "连接中" : "已断开";
   return `
@@ -2651,8 +2690,19 @@ async function runConsoleSync() {
   const sn = document.getElementById("console-session-select").value;
   const code = document.getElementById("console-code").value.trim();
   const language = document.getElementById("console-lang").value;
-  const activeLs = globalState.activeLocalScript;
+  let activeLs = globalState.activeLocalScript;
   if (!sn) return toast("请先选择一个已命名运行时会话", "warn");
+  // 若用户在输入框中将命令彻底改成了与绑定脚本无关的命令，则按普通命令执行
+  let overrideCmd = "";
+  if (activeLs && activeLs.script_path) {
+    const scriptFileName = activeLs.script_path.split(/[\\/]/).pop() || "";
+    const origPreview = String(activeLs.preview_cmd || "").trim();
+    if (code && scriptFileName && !code.toLowerCase().includes(scriptFileName.toLowerCase())) {
+      activeLs = null;
+    } else if (code && code !== origPreview) {
+      overrideCmd = code;
+    }
+  }
   if (!activeLs && !code) return toast("请输入要执行的命令或代码", "warn");
 
   const btn = document.getElementById("btn-exec-sync");
@@ -2690,6 +2740,7 @@ async function runConsoleSync() {
           companion_py_path: activeLs.companion_py_path || "",
           script_args: activeLs.script_args || {},
           extra_args: activeLs.extra_args || "",
+          override_command: overrideCmd,
         };
       }
       const streamHeaders = {
@@ -3613,9 +3664,25 @@ document.addEventListener("DOMContentLoaded", async () => {
     const valid = (p) => Number.isInteger(p) && p >= 1 && p <= 65535;
     if (!valid(remote_port) || !valid(local_port)) return toast("端口号需为 1 – 65535 之间的整数", "warn");
     closeModals();
+    const pendingId = `pf_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    const pendingEntry = {
+      pending_id: pendingId,
+      pending: true,
+      session_name,
+      remote_port,
+      local_port,
+      local_url: `http://127.0.0.1:${local_port}`,
+    };
+    globalState.pendingForwards = [
+      pendingEntry,
+      ...(globalState.pendingForwards || []).filter((p) => Number(p.local_port) !== Number(local_port)),
+    ];
+    renderForwardsList();
+    document.getElementById("forwards-list")?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     toast(`正在建立本地转发 127.0.0.1:${local_port} -> ${session_name}:${remote_port}...`, "info");
     try {
       const fw = await api("/api/forwards/start", "POST", { session_name, remote_port, local_port });
+      globalState.pendingForwards = (globalState.pendingForwards || []).filter((p) => p.pending_id !== pendingId);
       if (globalState.overview) {
         const entry =
           fw && typeof fw === "object" && fw.local_port
@@ -3641,10 +3708,14 @@ document.addEventListener("DOMContentLoaded", async () => {
           }
         });
         renderOverview(globalState.overview);
+      } else {
+        renderForwardsList();
       }
       toast(`端口转发就绪: http://127.0.0.1:${local_port}`);
       refreshOverviewBackground(false);
     } catch (err) {
+      globalState.pendingForwards = (globalState.pendingForwards || []).filter((p) => p.pending_id !== pendingId);
+      renderForwardsList();
       toast(`端口转发失败: ${err.message}`, "err");
     }
   });
@@ -3688,6 +3759,14 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
   });
   document.getElementById("btn-console-ls-unbind")?.addEventListener("click", () => clearActiveLocalScript(false));
+  document.getElementById("console-code")?.addEventListener("input", (e) => {
+    if (!globalState.activeLocalScript) return;
+    const argsEl = document.getElementById("console-ls-args-summary");
+    if (argsEl) {
+      const cur = String(e.target.value || "").trim();
+      argsEl.textContent = cur || globalState.activeLocalScript.preview_cmd || "";
+    }
+  });
   document.getElementById("btn-ls-rediscover")?.addEventListener("click", () => loadDiscoveredLocalScripts(false));
   document.getElementById("btn-ls-browse-main")?.addEventListener("click", () => browseLocalScriptPath("script"));
   document.getElementById("btn-ls-browse-py")?.addEventListener("click", () => browseLocalScriptPath("python"));

@@ -187,7 +187,7 @@ def prepare_polystrata_runtime() -> None:
         f_eng = sub_ex.submit(fetch_strata_poly_engine)
         f_dep.result()
         f_eng.result()
-    log("[通道 1] ✅ PolyStrata 完整运行时准备就绪（跳过 setup.py）")
+    log("[通道 1] ✅ PolyStrata 完整运行时准备就绪")
 
 
 def download_models(model_quant: str) -> Path:
@@ -300,7 +300,7 @@ def find_cu13_lib_dir() -> str:
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Qwen4-35B-A3B Colab L4 PolyStrata (方案 2 极速无 setup.py 版) 一键启动脚本"
+        description="Qwen4-35B-A3B Colab L4 PolyStrata 一键启动脚本"
     )
     parser.add_argument(
         "--tunnel",
@@ -311,18 +311,18 @@ def main() -> None:
     parser.add_argument(
         "--model",
         default=os.environ.get("MODEL_QUANT", "UD-IQ4_NL"),
-        help="量化版本 (默认 UD-IQ4_NL; 高精可选 UD-Q6_K)",
+        help="量化版本 ，L4上推荐UD-IQ4_NL（约100tok/s），或UD-Q6_K（约70tok/s)",
     )
     parser.add_argument(
         "--ctx",
         type=int,
         default=int(os.environ.get("CTX", "262144")),
-        help="上下文长度 (默认 262144 = 256K，可选 131072 / 196608 / 262144)",
+        help="上下文长度 (默认 262144 = 256K，可自己填写其他长度)",
     )
     parser.add_argument(
         "--hf-token",
         default=os.environ.get("HF_TOKEN", ""),
-        help="Hugging Face 访问令牌 (传入后自动启用 32 路高并发加速下载并防限速；留空则匿名 8 路下载)",
+        help="Hugging Face 访问令牌 (传入可以防止触发限速)",
     )
     parser.add_argument(
         "--api-key",
@@ -414,7 +414,7 @@ def main() -> None:
         f_pw = ex.submit(prewarm_file, engram_gguf)
         f_tok.result()
         f_pw.result()
-    log("[准备阶段] ✅ Tokenizer 与 Engram 内存预热完成（已跳过 140s SHA-256 校验）")
+    log("[准备阶段] ✅ Tokenizer 与 Engram 内存预热完成")
 
     # 阶段 C: 直写 strata-qwen4-<slug>.json 并后台拉起 serve/server.py
     model_id = f"qwen4-35b-a3b-{slug}"

@@ -1214,6 +1214,7 @@ def exec_local_script_stream(
     companion_py_path: str | None = None,
     script_args: dict[str, Any] | None = None,
     extra_args: str = "",
+    override_command: str = "",
     idle_timeout: int = 600,
     cancel_event: threading.Event | None = None,
 ):
@@ -1225,6 +1226,7 @@ def exec_local_script_stream(
         companion_py_path=companion_py_path,
         script_args=script_args,
         extra_args=extra_args,
+        override_command=override_command,
     )
     yield from _stream_kernel_with_rc_and_tunnel(
         session_name,
@@ -1241,6 +1243,7 @@ def exec_local_script_safe(
     companion_py_path: str | None = None,
     script_args: dict[str, Any] | None = None,
     extra_args: str = "",
+    override_command: str = "",
     timeout: int = 35,
     retries: int = 3,
 ) -> dict[str, Any]:
@@ -1252,6 +1255,7 @@ def exec_local_script_safe(
         companion_py_path=companion_py_path,
         script_args=script_args,
         extra_args=extra_args,
+        override_command=override_command,
     )
     t0 = time.time()
     out, err, rc, attempts = kernel_pool.execute(

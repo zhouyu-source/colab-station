@@ -279,6 +279,7 @@ class LocalScriptExecSpec(BaseModel):
     companion_py_path: str = ""
     script_args: dict[str, Any] = Field(default_factory=dict)
     extra_args: str = ""
+    override_command: str = ""
 
 
 class LocalScriptInspectReq(BaseModel):
@@ -739,6 +740,7 @@ async def api_exec_stream(req: ExecStreamReq, request: Request):
                     companion_py_path=req.local_script.companion_py_path,
                     script_args=req.local_script.script_args,
                     extra_args=req.local_script.extra_args,
+                    override_command=req.local_script.override_command,
                     idle_timeout=req.idle_timeout,
                     cancel_event=cancel_ev,
                 )
@@ -826,6 +828,7 @@ def api_exec(req: ExecCodeReq, request: Request):
                 companion_py_path=req.local_script.companion_py_path,
                 script_args=req.local_script.script_args,
                 extra_args=req.local_script.extra_args,
+                override_command=req.local_script.override_command,
                 timeout=req.timeout,
                 retries=req.retries,
             )
