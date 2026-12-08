@@ -1242,7 +1242,7 @@ def test_ssh_mux_gateway_shares_single_proxy_across_forwards_and_terminal(monkey
     import base64
     from backend import tunnel_manager
 
-    tm = tunnel_manager.TunnelManager()
+    tm = tunnel_manager.TunnelManager(prefer_async=False)
     spawned = []
     open_ports = set()
 
@@ -2032,7 +2032,7 @@ def test_forwards_api_list_auto_port_timeout_and_cli_foreground_cleanup(monkeypa
         m_start.assert_called_once_with("L4-A", 8188, None)
 
     # 2. start_forward 超时未就绪应自动终止进程并清理新建 mux；且 stdout 设为 DEVNULL、stderr 自动排空
-    tm = tunnel_manager.TunnelManager()
+    tm = tunnel_manager.TunnelManager(prefer_async=False)
     killed_procs = []
     popen_kwargs_list = []
 
@@ -2687,6 +2687,124 @@ def test_local_script_override_command_respects_console_edits():
         override_command="bash start_qwen4_l4_strata.sh",
     )
     assert built_bare["cli_args"] == []
+
+
+def test_async_ssh_single_layer_tunnel_url_bridge_and_multiplex(monkeypatch):
+    import asyncio
+    import socket
+    from backend import async_ssh_tunnel, tunnel_manager
+
+    assert async_ssh_tunnel.is_async_ssh_available() is True
+
+    # 1. 验证 /colab/ssh WS URL 构造与私钥/公钥生成
+    ws_url = async_ssh_tunnel.build_colab_ssh_ws_url("https://demo.colab.googleusercontent.com/", "tok-xyz")
+    assert ws_url.startswith("wss://demo.colab.googleusercontent.com/colab/ssh?")
+    assert "colab-runtime-proxy-token=tok-xyz" in ws_url
+    assert "colab-client-agent=ssh-mode-proxy" in ws_url
+
+    key, pubkey = async_ssh_tunnel.load_or_generate_ssh_key()
+    assert key is not None
+    assert pubkey.startswith(("ssh-ed25519 ", "ecdsa-sha2-"))
+
+    # 2. 验证 _WsSocketBridge 全双工传输 256 KiB 大包无损且不阻塞
+    async def _run_bridge_roundtrip() -> bytes:
+        q_in: asyncio.Queue[bytes | None] = asyncio.Queue()
+        sent_chunks: list[bytes] = []
+
+        class EchoFakeWS:
+            async def send(self, data: bytes) -> None:
+                sent_chunks.append(bytes(data))
+                await q_in.put(bytes(data))
+
+            async def close(self) -> None:
+                await q_in.put(None)
+
+            def __aiter__(self):
+                return self
+
+            async def __anext__(self) -> bytes:
+                item = await q_in.get()
+                if item is None:
+                    raise StopAsyncIteration
+                return item
+
+        s_peer, s_ws = socket.socketpair()
+        s_peer.setblocking(False)
+        s_ws.setblocking(False)
+        bridge = async_ssh_tunnel._WsSocketBridge(EchoFakeWS(), s_ws)
+        await bridge.start()
+        reader, writer = await asyncio.open_connection(sock=s_peer)
+        payload = (b"QWEN4-256K-CONTEXT-" * 14000)[: 256 * 1024]
+        writer.write(payload)
+        await writer.drain()
+        received = await asyncio.wait_for(reader.readexactly(len(payload)), timeout=5.0)
+        writer.close()
+        await bridge.close()
+        assert b"".join(sent_chunks) == payload
+        return received
+
+    got = asyncio.run(_run_bridge_roundtrip())
+    assert len(got) == 256 * 1024
+
+    # 3. 验证 TunnelManager 默认走单层 AsyncSSH 多路复用：多端口转发 + mux 共享 1 条连接
+    tm = tunnel_manager.TunnelManager()
+    assert tm._use_async_engine() is True
+
+    connect_count = []
+    closed_listeners = []
+
+    class FakeListener:
+        def __init__(self, port: int):
+            self._port = port
+
+        def get_port(self) -> int:
+            return self._port
+
+        def close(self) -> None:
+            closed_listeners.append(self._port)
+
+    class FakeConn:
+        def __init__(self):
+            self._closed = False
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+        def close(self) -> None:
+            self._closed = True
+
+        async def forward_local_port(self, _lh, lport, _rh, _rport):
+            return FakeListener(lport or 34567)
+
+    class FakeBridge:
+        closed = False
+        last_error = None
+
+        async def close(self) -> None:
+            self.closed = True
+
+    async def fake_connect_session(sn: str):
+        connect_count.append(sn)
+        return async_ssh_tunnel._SessionTunnel(session_name=sn, conn=FakeConn(), bridge=FakeBridge())
+
+    monkeypatch.setattr(tm._async_engine, "_connect_session", fake_connect_session)
+    with patch("backend.tunnel_manager._port_open", return_value=False):
+        f1 = tm.start_forward("L4-SINGLE", remote_port=18080, local_port=18080)
+        f2 = tm.start_forward("L4-SINGLE", remote_port=8188, local_port=18188)
+        mux_p = tm.ensure_mux("L4-SINGLE")
+
+    assert f1["transport"] == "asyncssh" and f1["local_port"] == 18080
+    assert f2["transport"] == "asyncssh" and f2["local_port"] == 18188
+    assert mux_p == 34567
+    # 关键断言：2 个端口转发 + 1 个交互终端 mux 仅建立 1 条底层 WS+SSH 连接
+    assert connect_count == ["L4-SINGLE"]
+    assert len(tm.list_forwards()) == 2
+
+    closed = tm.stop_session_forwards("L4-SINGLE")
+    assert set(closed) == {18080, 18188}
+    assert tm.list_forwards() == []
+    assert 34567 in closed_listeners
+
 
 
 

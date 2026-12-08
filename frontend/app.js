@@ -863,6 +863,7 @@ function renderForwardCard(fw) {
   }
   const state = fw.listening ? "is-ok" : fw.alive ? "is-warn" : "is-err";
   const stateText = fw.listening ? "监听中" : fw.alive ? "连接中" : "已断开";
+  const modeTag = fw.transport === "asyncssh" ? " · 单层直连" : "";
   return `
     <div class="runtime-card">
       <div class="runtime-card-top">
@@ -873,7 +874,7 @@ function renderForwardCard(fw) {
               <span>${escapeHtml(fw.local_url)}</span>
               <span class="muted" style="font-weight:500;">→ ${escapeHtml(fw.session_name)} :${escapeHtml(fw.remote_port)}</span>
             </div>
-            <div class="runtime-sub">本机端口 ${escapeHtml(fw.local_port)} · 远端端口 ${escapeHtml(fw.remote_port)}</div>
+            <div class="runtime-sub">本机端口 ${escapeHtml(fw.local_port)} · 远端端口 ${escapeHtml(fw.remote_port)}${modeTag}</div>
           </div>
         </div>
         <div class="btn-group">

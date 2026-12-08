@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .async_ssh_tunnel import AsyncSSHTunnelEngine, is_async_ssh_available
 from .colab_bridge import sync_session_files
 from .settings import (
     build_subprocess_env,
@@ -150,11 +151,20 @@ def build_ssh_proxy_command(session_name: str, colab_exe: str | None = None) -> 
 
 
 class TunnelManager:
-    def __init__(self) -> None:
+    def __init__(self, prefer_async: bool | None = None) -> None:
         self._lock = threading.Lock()
         self._forwards: dict[int, ForwardRecord] = {}
         self._muxes: dict[str, _MuxRecord] = {}
         self._mux_locks: dict[str, threading.Lock] = {}
+        self._prefer_async = prefer_async
+        self._async_engine = AsyncSSHTunnelEngine()
+
+    def _use_async_engine(self) -> bool:
+        if self._prefer_async is False:
+            return False
+        if self._prefer_async is None and os.environ.get("COLAB_STATION_LEGACY_SSH") == "1":
+            return False
+        return is_async_ssh_available()
 
     def _mux_lock(self, session_name: str) -> threading.Lock:
         with self._lock:
@@ -165,6 +175,9 @@ class TunnelManager:
             return lk
 
     def get_mux_port(self, session_name: str) -> int | None:
+        async_port = self._async_engine.get_mux_port(session_name)
+        if async_port is not None:
+            return async_port
         with self._lock:
             rec = self._muxes.get(session_name)
         if rec and rec.proc.poll() is None and _port_open(rec.mux_port):
@@ -172,16 +185,20 @@ class TunnelManager:
         return None
 
     def stop_mux(self, session_name: str) -> bool:
+        stopped_async = bool(self._async_engine.stop_session(session_name))
         with self._lock:
             rec = self._muxes.pop(session_name, None)
         if not rec:
-            return False
+            return stopped_async
         _terminate_proc_tree(rec.proc)
         return True
 
     def ensure_mux(self, session_name: str) -> int:
         """为指定会话建立或复用唯一一条经 /colab/ssh 的本地回环 SSH 多路复用网关端口。"""
         session_name = validate_session_name(session_name)
+        if self._use_async_engine():
+            return self._async_engine.ensure_mux(session_name)
+
         ssh_exe = shutil.which("ssh")
         if not ssh_exe:
             raise RuntimeError("未找到系统 OpenSSH (ssh.exe)，请先启用 Windows OpenSSH 客户端。")
@@ -201,6 +218,7 @@ class TunnelManager:
             cmd = [
                 ssh_exe,
                 "-N",
+                "-C",
                 "-o", "StrictHostKeyChecking=no",
                 "-o", "UserKnownHostsFile=NUL",
                 "-o", "ServerAliveInterval=30",
@@ -263,14 +281,17 @@ class TunnelManager:
         local_port: int | None = 18188,
     ) -> dict[str, Any]:
         session_name = validate_session_name(session_name)
-        ssh_exe = shutil.which("ssh")
-        if not ssh_exe:
-            raise RuntimeError("未找到系统 OpenSSH (ssh.exe)，请先启用 Windows OpenSSH 客户端。")
-
         if local_port is None:
             local_port = _alloc_free_port()
         elif _port_open(local_port):
             raise RuntimeError(f"本机端口 {local_port} 已被其他程序占用，请换一个本机端口（如 18188 / 18189）。")
+
+        if self._use_async_engine():
+            return self._async_engine.start_forward(session_name, int(remote_port), int(local_port))
+
+        ssh_exe = shutil.which("ssh")
+        if not ssh_exe:
+            raise RuntimeError("未找到系统 OpenSSH (ssh.exe)，请先启用 Windows OpenSSH 客户端。")
 
         had_mux = self.get_mux_port(session_name) is not None
         mux_port = self.ensure_mux(session_name)
@@ -350,6 +371,8 @@ class TunnelManager:
             return any(rec.session_name == session_name for rec in self._forwards.values())
 
     def stop_forward(self, local_port: int) -> dict[str, Any]:
+        if self._async_engine.stop_forward(local_port):
+            return {"stopped": True, "local_port": local_port}
         with self._lock:
             rec = self._forwards.pop(local_port, None)
         if not rec:
@@ -362,12 +385,12 @@ class TunnelManager:
         target = str(session_name or "").strip()
         if not target:
             return []
+        closed: list[int] = list(self._async_engine.stop_session(target))
         with self._lock:
             ports = [p for p, rec in self._forwards.items() if rec.session_name == target]
-        closed: list[int] = []
         for p in ports:
             res = self.stop_forward(p)
-            if res.get("stopped"):
+            if res.get("stopped") and p not in closed:
                 closed.append(p)
         self.stop_mux(target)
         with self._lock:
@@ -376,19 +399,20 @@ class TunnelManager:
 
     def prune_stale_forwards(self, active_sessions: set[str]) -> list[int]:
         """当外部或网页端已卸载实例时，自动关闭不再存在的运行时关联的本地端口转发及共享网关。"""
+        closed: list[int] = list(self._async_engine.prune_stale(active_sessions))
         with self._lock:
             ports = [p for p, rec in self._forwards.items() if rec.session_name not in active_sessions]
             stale_muxes = [sn for sn in self._muxes.keys() if sn not in active_sessions]
-        closed: list[int] = []
         for p in ports:
             res = self.stop_forward(p)
-            if res.get("stopped"):
+            if res.get("stopped") and p not in closed:
                 closed.append(p)
         for sn in stale_muxes:
             self.stop_mux(sn)
         return closed
 
     def stop_all(self) -> None:
+        self._async_engine.stop_all()
         with self._lock:
             ports = list(self._forwards.keys())
             mux_sessions = list(self._muxes.keys())
@@ -398,9 +422,9 @@ class TunnelManager:
             self.stop_mux(sn)
 
     def list_forwards(self) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = list(self._async_engine.list_forwards())
         with self._lock:
             records = list(self._forwards.values())
-        items = []
         for rec in records:
             if rec.proc.poll() is not None and rec.last_error is None:
                 try:

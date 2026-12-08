@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "colab-station"
-version = "0.4.0"
+version = "0.4.1"
 description = "Windows 桌面端 Google Colab 管理与 AI 工作流中控台"
 requires-python = ">=3.11"
 dependencies = [
@@ -12,6 +12,7 @@ dependencies = [
     "uvicorn[standard]>=0.32.0",
     "httpx>=0.27.0",
     "websockets>=13.0",
+    "asyncssh>=2.17.0",
     "pywebview>=5.3",
     "pystray>=0.19.5",
     "pillow>=10.4.0",
