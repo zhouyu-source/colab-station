@@ -1524,8 +1524,8 @@ def _read_ppid_and_pgid(pid):
             if len(fields) >= 3:
                 ppid = int(fields[1])
                 pgid = int(fields[2])
-    except Exception as exc:
-        _log.warning("软重置会话 %s 的远端进程清理步骤失败，将继续执行内核销毁: %s", clean, exc)
+    except Exception:
+        pass
     return ppid, pgid
 
 def _read_cmdline(pid):
@@ -1585,8 +1585,11 @@ def _is_protected_proc(pid, cmdline):
         return True
     for kw in _PROTECTED_KEYWORDS:
         if kw in low:
-            # 特例：用户脚本路径恰好包含 drive（如 /content/drive/.../start_*.sh）不应被当作挂载守护进程保护
+            # 特例 1：用户脚本路径恰好包含 drive（如 /content/drive/.../start_*.sh）不应被当作挂载守护进程保护
             if kw == "drive" and ("/content/drive/" in low) and not ("fuse" in low or "mount" in low or "drive_fs" in low or "drivefs" in low):
+                continue
+            # 特例 2：仅保护 sshd 主监听进程（/usr/sbin/sshd 或 [listener]），放行清理 sshd: [accepted]/root 等僵尸子会话
+            if kw == "sshd" and low.startswith("sshd:") and ("/usr/sbin/sshd" not in low) and ("[listener]" not in low):
                 continue
             return True
     return False
@@ -1675,8 +1678,10 @@ for pid, info in all_procs.items():
     low = cmd.lower()
     matched = any(k in low for k in _USER_SERVICE_KEYWORDS)
     if not matched:
+        if low.startswith("sshd:") and ("/usr/sbin/sshd" not in low) and ("[listener]" not in low):
+            matched = True
         # 仅匹配命令行明确运行 /content/ 下用户目录脚本/可执行文件的进程，避免误伤系统代理进程
-        if "/content/" in cmd and not ("drivefs" in low or "fusermount" in low or "colab_kernel" in low or "ipykernel" in low):
+        elif "/content/" in cmd and not ("drivefs" in low or "fusermount" in low or "colab_kernel" in low or "ipykernel" in low):
             matched = True
     if matched:
         bg_pid_set.add(pid)
@@ -1695,8 +1700,8 @@ for pid in all_targets:
             killed_pgids.add(pgid)
         else:
             os.kill(pid, signal.SIGTERM)
-    except Exception as exc:
-        _log.warning("软重置会话 %s 的远端进程清理步骤失败，将继续执行内核销毁: %s", clean, exc)
+    except Exception:
+        pass
 
 if all_targets:
     time.sleep(0.8)

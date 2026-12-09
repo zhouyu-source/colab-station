@@ -314,6 +314,10 @@
               <div class="terminal-head">
                 <div class="terminal-dots"><i></i><i></i><i></i></div>
                 <span id="console-term-title" class="terminal-title">output</span>
+                <label class="term-auto-clear" title="勾选后每次执行前自动清空旧输出；默认不勾选，保留历史命令与结果">
+                  <input type="checkbox" id="console-auto-clear" />
+                  <span>自动清空结果</span>
+                </label>
                 <span id="console-status" class="term-status">空闲</span>
                 <button id="btn-copy-output" class="btn btn-xs btn-icon" title="复制输出"><svg class="ic"><use href="#i-copy"/></svg></button>
                 <button id="btn-clear-output" class="btn btn-xs btn-icon" title="清空输出"><svg class="ic"><use href="#i-trash"/></svg></button>

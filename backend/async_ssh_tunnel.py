@@ -101,13 +101,62 @@ def _explain_ws_status(status_code: int | None, body: str = "") -> str:
     if status_code == 429:
         return (
             "SSH 会话数已达上限 (HTTP 429)：已有外部 colab ssh 或 IDE 占用该运行时，"
-            "请先关闭外部终端连接后重试"
+            f"请先关闭外部终端连接后重试{f' ({snippet})' if snippet else ''}"
         )
     if status_code == 502:
         return "远端容器 sshd 不可达 (HTTP 502)，请检查运行时健康状态"
     if status_code:
         return f"Colab SSH WebSocket 握手被拒绝 (HTTP {status_code}): {snippet}"
     return f"Colab SSH WebSocket 连接失败: {snippet or '网络异常'}"
+
+
+_ZOMBIE_SSHD_CLEANUP_SCRIPT = """
+import os, signal, time
+
+killed = []
+for entry in os.listdir("/proc"):
+    if not entry.isdigit():
+        continue
+    pid = int(entry)
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            cmd = f.read().replace(b"\\x00", b" ").decode("utf-8", errors="replace").strip()
+    except Exception:
+        continue
+    low = cmd.lower()
+    # 仅清理 sshd 会话/半开僵尸子进程（如 sshd: [accepted]、sshd: [net]、sshd: root@notty），
+    # 绝对保留主监听守护进程（含 /usr/sbin/sshd 或 [listener]）。
+    if low.startswith("sshd:") and ("/usr/sbin/sshd" not in low) and ("[listener]" not in low):
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed.append((pid, cmd))
+        except Exception:
+            pass
+if killed:
+    time.sleep(0.3)
+print(f"KILLED_SSHD={len(killed)}")
+""".strip()
+
+
+def cleanup_remote_zombie_sshd(session_name: str) -> int:
+    """通过 Jupyter 通道精准清理远端卡死的 sshd 僵尸子进程（不伤 /usr/sbin/sshd 主进程）。"""
+    try:
+        res = safe_exec.exec_safe(
+            session_name,
+            _ZOMBIE_SSHD_CLEANUP_SCRIPT,
+            language="python",
+            timeout=10,
+            retries=0,
+            channel="metrics",
+        )
+        stdout = str(res.get("stdout") or "")
+        for line in stdout.splitlines():
+            s = line.strip()
+            if s.startswith("KILLED_SSHD="):
+                return int(s.split("=", 1)[1].strip() or 0)
+    except Exception as exc:
+        _log.debug("清理远端僵尸 sshd 会话失败 (%s): %s", session_name, exc)
+    return 0
 
 
 class _WsSocketBridge:
@@ -177,14 +226,25 @@ class _WsSocketBridge:
             if t is not cur and not t.done():
                 t.cancel()
         try:
-            await self._ws.close()
+            await asyncio.wait_for(self._ws.close(), timeout=2.0)
         except Exception:
             pass
+        # 强制切断底层 TCP transport，防止半开连接滞留进程内持续占用 Colab 唯一 /colab/ssh 名额
+        transport = getattr(self._ws, "transport", None)
+        if transport is not None:
+            try:
+                transport.close()
+            except Exception:
+                pass
         if self._writer is not None:
             try:
                 self._writer.close()
             except Exception:
                 pass
+        try:
+            self._sock_ws.close()
+        except Exception:
+            pass
 
 
 @dataclass
@@ -250,7 +310,11 @@ class AsyncSSHTunnelEngine:
     def _run(self, coro: Any, timeout: float = 25.0) -> Any:
         loop = self._ensure_loop()
         fut = asyncio.run_coroutine_threadsafe(coro, loop)
-        return fut.result(timeout=timeout)
+        try:
+            return fut.result(timeout=timeout)
+        except BaseException:
+            fut.cancel()
+            raise
 
     def _get_session_lock(self, session_name: str) -> asyncio.Lock:
         lk = self._session_locks.get(session_name)
@@ -265,11 +329,16 @@ class AsyncSSHTunnelEngine:
 
         proxy_url = safe_exec._effective_proxy_url()
         last_exc: Exception | None = None
-        for attempt in range(2):
+        retry_429_delays = (1.2, 2.0)
+        attempt_429 = 0
+        zombie_cleaned = False
+        auth_refreshed = False
+
+        while True:
             rec = await asyncio.to_thread(
                 safe_exec.kernel_pool._ensure_fresh_session,
                 session_name,
-                attempt > 0,
+                auth_refreshed,
             )
             ws_url = build_colab_ssh_ws_url(str(rec["url"]), str(rec["token"]))
             headers = {
@@ -293,13 +362,27 @@ class AsyncSSHTunnelEngine:
                 code = getattr(resp, "status_code", None)
                 raw_body = getattr(resp, "body", b"") or b""
                 body = raw_body.decode("utf-8", errors="replace") if isinstance(raw_body, (bytes, bytearray)) else str(raw_body)
-                if code in (401, 403) and attempt == 0:
+                if code in (401, 403) and not auth_refreshed:
+                    auth_refreshed = True
                     last_exc = RuntimeError(_explain_ws_status(code, body))
+                    continue
+                if code == 429 and attempt_429 < len(retry_429_delays):
+                    # 首次遭遇 429 时通过 Jupyter 通道主动清理远端卡死的 sshd: [accepted] / sshd: root 僵尸子进程
+                    if not zombie_cleaned:
+                        zombie_cleaned = True
+                        killed_cnt = await asyncio.to_thread(cleanup_remote_zombie_sshd, session_name)
+                        if killed_cnt > 0:
+                            _log.info("已清理远端 %d 个僵尸 sshd 子进程 (%s)，等待代理释放名额后重连", killed_cnt, session_name)
+                    delay = retry_429_delays[attempt_429]
+                    attempt_429 += 1
+                    _log.info("Colab /colab/ssh 返回 429，等待 %.1fs 后进行第 %d 次重试", delay, attempt_429)
+                    await asyncio.sleep(delay)
                     continue
                 raise RuntimeError(_explain_ws_status(code, body)) from exc
             except Exception as exc:
                 last_exc = exc
-                if attempt == 0 and any(k in str(exc).lower() for k in ("401", "403")):
+                if not auth_refreshed and any(k in str(exc).lower() for k in ("401", "403")):
+                    auth_refreshed = True
                     continue
                 raise RuntimeError(f"连接 Colab SSH WebSocket 失败: {exc}") from exc
         raise last_exc or RuntimeError("连接 Colab SSH WebSocket 失败")
@@ -316,8 +399,8 @@ class AsyncSSHTunnelEngine:
         s_ws.setblocking(False)
 
         bridge = _WsSocketBridge(ws, s_ws)
-        await bridge.start()
         try:
+            await bridge.start()
             conn = await asyncssh.connect(
                 host="colab-runtime",
                 sock=s_ssh,
@@ -338,12 +421,14 @@ class AsyncSSHTunnelEngine:
                 max_pktsize=65536,
                 login_timeout=18,
             )
-        except Exception as exc:
+        except BaseException as exc:
             await bridge.close()
             try:
                 s_ssh.close()
             except OSError:
                 pass
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             raise RuntimeError(f"单层 AsyncSSH 握手失败: {exc}") from exc
 
         return _SessionTunnel(session_name=session_name, conn=conn, bridge=bridge)
@@ -364,17 +449,22 @@ class AsyncSSHTunnelEngine:
             tun.mux_port = None
         try:
             tun.conn.close()
+            wait_closed = getattr(tun.conn, "wait_closed", None)
+            if callable(wait_closed):
+                await asyncio.wait_for(wait_closed(), timeout=1.0)
         except Exception:
             pass
         await tun.bridge.close()
 
-    async def _ensure_session_locked(self, session_name: str) -> _SessionTunnel:
+    async def _ensure_session_locked(self, session_name: str, *, force_reconnect: bool = False) -> _SessionTunnel:
         existing = self._sessions.get(session_name)
-        if existing is not None and existing.is_alive():
+        if existing is not None and (not force_reconnect) and existing.is_alive():
             return existing
         if existing is not None:
             self._sessions.pop(session_name, None)
             await self._close_tunnel(existing)
+            # 给 Google Colab 代理端短暂窗口回收旧 /colab/ssh 会话，避免紧接着重连触发 HTTP 429
+            await asyncio.sleep(1.0)
         tun = await self._connect_session(session_name)
         self._sessions[session_name] = tun
         return tun
@@ -386,6 +476,7 @@ class AsyncSSHTunnelEngine:
         local_port: int,
     ) -> dict[str, Any]:
         async with self._get_session_lock(session_name):
+            reused = self.has_session(session_name)
             tun = await self._ensure_session_locked(session_name)
             old = tun.forwards.pop(local_port, None)
             if old is not None:
@@ -400,8 +491,24 @@ class AsyncSSHTunnelEngine:
                     "127.0.0.1",
                     remote_port,
                 )
-            except Exception as exc:
+            except OSError as exc:
                 raise RuntimeError(f"建立本地端口转发 127.0.0.1:{local_port} -> :{remote_port} 失败: {exc}") from exc
+            except Exception as exc:
+                if not reused:
+                    raise RuntimeError(f"建立本地端口转发 127.0.0.1:{local_port} -> :{remote_port} 失败: {exc}") from exc
+                # 复用的底层连接可能处于半死状态，强制关闭并重建一次后再重试
+                tun = await self._ensure_session_locked(session_name, force_reconnect=True)
+                try:
+                    listener = await tun.conn.forward_local_port(
+                        "127.0.0.1",
+                        local_port,
+                        "127.0.0.1",
+                        remote_port,
+                    )
+                except Exception as retry_exc:
+                    raise RuntimeError(
+                        f"建立本地端口转发 127.0.0.1:{local_port} -> :{remote_port} 失败: {retry_exc}"
+                    ) from retry_exc
             actual_port = int(listener.get_port() or local_port)
             tun.forwards[actual_port] = (remote_port, listener)
             return {
@@ -419,10 +526,17 @@ class AsyncSSHTunnelEngine:
 
     async def _ensure_mux_async(self, session_name: str) -> int:
         async with self._get_session_lock(session_name):
+            reused = self.has_session(session_name)
             tun = await self._ensure_session_locked(session_name)
             if tun.mux_listener is not None and tun.mux_port:
                 return tun.mux_port
-            listener = await tun.conn.forward_local_port("127.0.0.1", 0, "127.0.0.1", 2222)
+            try:
+                listener = await tun.conn.forward_local_port("127.0.0.1", 0, "127.0.0.1", 2222)
+            except Exception:
+                if not reused:
+                    raise
+                tun = await self._ensure_session_locked(session_name, force_reconnect=True)
+                listener = await tun.conn.forward_local_port("127.0.0.1", 0, "127.0.0.1", 2222)
             port = int(listener.get_port())
             tun.mux_listener = listener
             tun.mux_port = port
@@ -438,6 +552,10 @@ class AsyncSSHTunnelEngine:
                             entry[1].close()
                         except Exception:
                             pass
+                        # 该会话已无活跃端口转发且未开启交互终端 mux 端口时，主动关闭底层连接释放 /colab/ssh 名额
+                        if not tun.forwards and tun.mux_listener is None:
+                            self._sessions.pop(sn, None)
+                            await self._close_tunnel(tun)
                         return True
         return False
 
@@ -497,10 +615,10 @@ class AsyncSSHTunnelEngine:
         return tun is not None and tun.is_alive()
 
     def ensure_mux(self, session_name: str) -> int:
-        return int(self._run(self._ensure_mux_async(session_name), timeout=25.0))
+        return int(self._run(self._ensure_mux_async(session_name), timeout=35.0))
 
     def start_forward(self, session_name: str, remote_port: int, local_port: int) -> dict[str, Any]:
-        return self._run(self._start_forward_async(session_name, remote_port, local_port), timeout=25.0)
+        return self._run(self._start_forward_async(session_name, remote_port, local_port), timeout=35.0)
 
     def stop_forward(self, local_port: int) -> bool:
         if self._loop is None or not self._loop.is_running():

@@ -2196,13 +2196,16 @@ def test_local_script_discover_inspect_payload_and_api(tmp_path: Path, monkeypat
         info_real = local_scripts.inspect_local_script(str(builtin_sh))
         assert Path(info_real["companion_py_path"]).resolve() == builtin_py.resolve()
         by_flag = {p["flag"]: p for p in info_real["params"]}
-        for expected_flag in ("--tunnel", "--model", "--ctx", "--host", "--port", "--vram-reserve-mib", "--vision"):
+        for expected_flag in (
+            "--tunnel", "--model", "--ctx", "--host", "--port",
+            "--vram-reserve-mib", "--vision", "--kv", "--draft-opt", "--ple-direct",
+        ):
             assert expected_flag in by_flag
         assert by_flag["--tunnel"]["kind"] == "bool"
         assert by_flag["--tunnel"]["default"] is False
-        assert by_flag["--model"]["default"] == "UD-IQ4_NL"
+        assert by_flag["--model"]["default"] == "UD-Q6_K_XL"
         model_sugg = [s["value"] for s in by_flag["--model"]["suggestions"]]
-        assert model_sugg == ["UD-IQ4_NL", "UD-Q6_K"]
+        assert model_sugg == ["UD-Q6_K_XL", "UD-IQ4_NL"]
         assert "35B-A3B" not in model_sugg
         assert by_flag["--ctx"]["kind"] == "int"
         assert by_flag["--ctx"]["default"] == 262144
@@ -2804,6 +2807,175 @@ def test_async_ssh_single_layer_tunnel_url_bridge_and_multiplex(monkeypatch):
     assert set(closed) == {18080, 18188}
     assert tm.list_forwards() == []
     assert 34567 in closed_listeners
+
+
+def test_async_ssh_tunnel_cleanup_and_429_retry(monkeypatch):
+    import asyncio
+    import socket
+    from types import SimpleNamespace
+    from websockets.exceptions import InvalidStatus
+    from backend import async_ssh_tunnel, tunnel_manager
+
+    # 1. 验证 _WsSocketBridge.close() 在 ws.close() 异常时仍强制关闭底层 transport
+    transport_closed = []
+
+    class FakeTransport:
+        def close(self) -> None:
+            transport_closed.append(True)
+
+    class BrokenWS:
+        transport = FakeTransport()
+
+        async def close(self) -> None:
+            raise RuntimeError("half-open close failed")
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self):
+            await asyncio.sleep(30)
+            return b""
+
+    async def _test_bridge_force_close():
+        s_peer, s_ws = socket.socketpair()
+        s_peer.setblocking(False)
+        s_ws.setblocking(False)
+        bridge = async_ssh_tunnel._WsSocketBridge(BrokenWS(), s_ws)
+        await bridge.start()
+        await bridge.close()
+        s_peer.close()
+        assert bridge.closed is True
+
+    asyncio.run(_test_bridge_force_close())
+    assert transport_closed == [True]
+
+    # 2. 验证 stop_forward 移除最后一个转发（且无 mux_listener）时主动释放底层会话
+    tm = tunnel_manager.TunnelManager()
+    bridge_closed = []
+
+    class FakeListener:
+        def __init__(self, port: int):
+            self._port = port
+
+        def get_port(self) -> int:
+            return self._port
+
+        def close(self) -> None:
+            pass
+
+    class FakeConn:
+        def __init__(self):
+            self._closed = False
+
+        def is_closed(self) -> bool:
+            return self._closed
+
+        def close(self) -> None:
+            self._closed = True
+
+        async def wait_closed(self) -> None:
+            return None
+
+        async def forward_local_port(self, _lh, lport, _rh, _rport):
+            return FakeListener(lport or 34568)
+
+    class FakeBridge:
+        closed = False
+        last_error = None
+
+        async def close(self) -> None:
+            self.closed = True
+            bridge_closed.append(True)
+
+    async def fake_connect(sn: str):
+        return async_ssh_tunnel._SessionTunnel(session_name=sn, conn=FakeConn(), bridge=FakeBridge())
+
+    monkeypatch.setattr(tm._async_engine, "_connect_session", fake_connect)
+    with patch("backend.tunnel_manager._port_open", return_value=False):
+        tm.start_forward("L4-IDLE", remote_port=18080, local_port=18180)
+    assert tm._async_engine.has_session("L4-IDLE") is True
+    tm.stop_forward(18180)
+    assert tm._async_engine.has_session("L4-IDLE") is False
+    assert bridge_closed == [True]
+
+    # 3. 验证 _open_ws 遇到短暂 HTTP 429 自动触发远端僵尸 sshd 清理并退避重试成功
+    attempts = []
+    cleaned_sessions = []
+    fake_ws = object()
+
+    async def fake_ws_connect(*_args, **_kwargs):
+        attempts.append(1)
+        if len(attempts) == 1:
+            raise InvalidStatus(SimpleNamespace(status_code=429, body=b"too many ssh sessions"))
+        return fake_ws
+
+    async def fake_sleep(_sec: float) -> None:
+        return None
+
+    def fake_cleanup_zombie(sn: str) -> int:
+        cleaned_sessions.append(sn)
+        return 1
+
+    async def _test_429_retry():
+        engine = async_ssh_tunnel.AsyncSSHTunnelEngine()
+        with (
+            patch("websockets.asyncio.client.connect", side_effect=fake_ws_connect),
+            patch("backend.safe_exec._effective_proxy_url", return_value=""),
+            patch(
+                "backend.safe_exec.kernel_pool._ensure_fresh_session",
+                return_value={"url": "https://example.colab.google", "token": "tok"},
+            ),
+            patch("backend.async_ssh_tunnel.cleanup_remote_zombie_sshd", side_effect=fake_cleanup_zombie),
+            patch("backend.async_ssh_tunnel.asyncio.sleep", side_effect=fake_sleep),
+        ):
+            ws = await engine._open_ws("L4-RETRY", "ssh-ed25519 AAAA")
+            assert ws is fake_ws
+
+    asyncio.run(_test_429_retry())
+    assert len(attempts) == 2
+    assert cleaned_sessions == ["L4-RETRY"]
+
+
+def test_console_auto_clear_checkbox_and_command_echo_ui():
+    html = (PROJECT_ROOT / "frontend" / "index.html").read_text(encoding="utf-8")
+    css = (PROJECT_ROOT / "frontend" / "styles.css").read_text(encoding="utf-8")
+    js = (PROJECT_ROOT / "frontend" / "app.js").read_text(encoding="utf-8")
+
+    # 1. 复选框位于终端顶栏、状态标签左侧且默认不勾选
+    cb_idx = html.find('id="console-auto-clear"')
+    st_idx = html.find('id="console-status"')
+    assert cb_idx != -1 and st_idx != -1 and cb_idx < st_idx
+    cb_tag = html[max(0, cb_idx - 40) : cb_idx + 40]
+    assert "checked" not in cb_tag
+
+    # 2. 样式与历史保留/命令回显逻辑存在
+    assert ".term-auto-clear" in css
+    assert "CONSOLE_AUTO_CLEAR_KEY" in js
+    assert "prepareConsoleOutputForCommand" in js
+    assert "initConsoleAutoClearToggle()" in js
+
+
+def test_qwen4_script_exposes_polystrata_poly12_options():
+    from backend import local_scripts
+
+    builtin_sh = PROJECT_ROOT / "scripts" / "start_qwen4_l4_strata.sh"
+    info = local_scripts.inspect_local_script(str(builtin_sh))
+    by_flag = {p["flag"]: p for p in info["params"]}
+
+    assert by_flag["--kv"]["kind"] == "choice"
+    assert by_flag["--kv"]["default"] == "nvfp4"
+    assert by_flag["--kv"]["choices"] == ["nvfp4", "q8_0", "fp16"]
+    assert by_flag["--draft-opt"]["kind"] == "choice"
+    assert by_flag["--draft-opt"]["default"] == "on"
+    assert by_flag["--draft-opt"]["choices"] == ["on", "off"]
+    assert by_flag["--ple-direct"]["kind"] == "bool"
+    assert by_flag["--ple-direct"]["default"] is False
+    model_vals = [s["value"] for s in by_flag["--model"].get("suggestions", [])]
+    assert "UD-IQ4_NL" in model_vals
+    assert "UD-Q6_K_XL" in model_vals
+
+
+
 
 
 

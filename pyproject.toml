@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "colab-station"
-version = "0.4.1"
+version = "0.4.2"
 description = "Windows 桌面端 Google Colab 管理与 AI 工作流中控台"
 requires-python = ">=3.11"
 dependencies = [

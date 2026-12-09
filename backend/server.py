@@ -63,7 +63,7 @@ def _extract_hostname(host_header: str) -> str:
     return raw.split(":", 1)[0]
 
 
-app = FastAPI(title="Colab Station", version="0.4.1")
+app = FastAPI(title="Colab Station", version="0.4.2")
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$",

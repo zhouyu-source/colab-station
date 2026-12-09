@@ -577,7 +577,11 @@ function connectServerEvents() {
     const codeEl = document.getElementById("console-code");
     if (codeEl && typeof code === "string") codeEl.value = code;
     const outEl = document.getElementById("console-output");
-    if (outEl) outEl.textContent = `[CLI 执行中] 正在向 [${sn}] 投递 ${language || "bash"} 代码...`;
+    if (outEl) {
+      prepareConsoleOutputForCommand(outEl, sn, `CLI · ${language || "bash"}`, code || "");
+      outEl.textContent += `[CLI 执行中] 正在向 [${sn}] 投递 ${language || "bash"} 代码...\n`;
+      outEl.scrollTop = outEl.scrollHeight;
+    }
     setConsoleStatus("run", "CLI 执行中", `${sn} — ${language || "bash"}`);
     toast(`[CLI] 正在 [${sn}] 执行远端指令...`, "info");
   });
@@ -588,15 +592,18 @@ function connectServerEvents() {
     const { session_name: sn, language, result, error } = msg.data;
     const outEl = document.getElementById("console-output");
     if (error) {
-      if (outEl) outEl.textContent = `[CLI 执行异常]\n${error}`;
+      if (outEl) {
+        outEl.textContent += `[CLI 执行异常]\n${error}\n`;
+        outEl.scrollTop = outEl.scrollHeight;
+      }
       setConsoleStatus("err", "执行失败", `${sn} — ${language || "bash"}`);
       toast(`[CLI] 指令执行失败: ${error}`, "err");
       return;
     }
     if (result) {
-      const header = `=== [CLI] ${result.ok ? "执行成功" : "执行失败"} (耗时 ${result.elapsed_sec}s, 尝试 ${result.attempts} 次) ===\n`;
+      const footer = `\n=== [CLI] ${result.ok ? "执行成功" : "执行失败"} (耗时 ${result.elapsed_sec}s, 尝试 ${result.attempts} 次) ===\n`;
       if (outEl) {
-        outEl.textContent = header + (result.stdout || "") + (result.stderr ? `\n[STDERR]\n${result.stderr}` : "");
+        outEl.textContent += (result.stdout || "") + (result.stderr ? `\n[STDERR]\n${result.stderr}` : "") + footer;
         outEl.scrollTop = outEl.scrollHeight;
       }
       setConsoleStatus(result.ok ? "ok" : "err", result.ok ? `成功 · ${result.elapsed_sec}s` : "执行失败", `${sn} — ${language || "bash"}`);
@@ -2685,6 +2692,63 @@ async function stopConsoleExec() {
   }
 }
 
+const CONSOLE_AUTO_CLEAR_KEY = "colab_console_auto_clear";
+const CONSOLE_PLACEHOLDER_TEXT = "等待执行命令...";
+
+function isConsoleAutoClearEnabled() {
+  const el = document.getElementById("console-auto-clear");
+  return !!(el && el.checked);
+}
+
+function initConsoleAutoClearToggle() {
+  const el = document.getElementById("console-auto-clear");
+  if (!el) return;
+  try {
+    const saved = localStorage.getItem(CONSOLE_AUTO_CLEAR_KEY);
+    el.checked = saved === "1";
+  } catch {
+    el.checked = false;
+  }
+  el.addEventListener("change", () => {
+    try {
+      localStorage.setItem(CONSOLE_AUTO_CLEAR_KEY, el.checked ? "1" : "0");
+    } catch {}
+  });
+}
+
+function prepareConsoleOutputForCommand(outEl, sessionName, runLabel, commandText) {
+  if (!outEl) return;
+  const autoClear = isConsoleAutoClearEnabled();
+  const prevRaw = outEl.textContent || "";
+  const prevTrim = prevRaw.trim();
+  const hasHistory = !autoClear && prevTrim.length > 0 && prevTrim !== CONSOLE_PLACEHOLDER_TEXT;
+
+  const ts = new Date().toLocaleTimeString("zh-CN", { hour12: false });
+  const isPython = String(runLabel || "").toLowerCase().includes("python");
+  const promptPrefix = isPython ? ">>> " : "$ ";
+  const cleanCmd = String(commandText || "").trim();
+  const cmdBlock = cleanCmd
+    ? cleanCmd
+        .split(/\r?\n/)
+        .map((line, idx) => (idx === 0 ? `${promptPrefix}${line}` : `  ${line}`))
+        .join("\n")
+    : `${promptPrefix}(未提供命令)`;
+
+  let prefix = "";
+  if (hasHistory) {
+    prefix = prevRaw.endsWith("\n") ? "" : "\n";
+    prefix += "────────────────────────────────────────\n";
+  }
+  const banner = `[${ts}] [${sessionName} · ${runLabel}]\n${cmdBlock}\n`;
+  let next = (hasHistory ? prevRaw + prefix : "") + banner;
+  if (next.length > MAX_CONSOLE_CHARS) {
+    const keepLen = Math.floor(MAX_CONSOLE_CHARS * 0.85);
+    next = `[输出已超过 ${Math.round(MAX_CONSOLE_CHARS / 1000)}K 字符，已自动裁剪早期日志...]\n` + next.slice(-keepLen);
+  }
+  outEl.textContent = next;
+  outEl.scrollTop = outEl.scrollHeight;
+}
+
 async function runConsoleSync() {
   const lockReason = getAuthLockReason();
   if (lockReason) return toast(lockReason, "warn");
@@ -2729,7 +2793,18 @@ async function runConsoleSync() {
     globalState.execStreamSession = sn;
     if (stopBtn) stopBtn.classList.remove("hidden");
     const runLabel = activeLs ? `本地脚本 (${activeLs.script_path.split(/[\\/]/).pop()})` : language;
-    outEl.textContent = `[连接中] 正在向 [${sn}] 建立流式 ${runLabel} 执行通道...\n`;
+    const displayCmd = code || (activeLs && activeLs.preview_cmd) || "";
+    prepareConsoleOutputForCommand(outEl, sn, runLabel, displayCmd);
+    const connectingHint = `[连接中] 正在向 [${sn}] 建立流式 ${runLabel} 执行通道...\n`;
+    let connectingHintActive = true;
+    appendChunk(connectingHint);
+    const clearConnectingHint = () => {
+      if (!connectingHintActive) return;
+      connectingHintActive = false;
+      if (outEl.textContent.endsWith(connectingHint)) {
+        outEl.textContent = outEl.textContent.slice(0, -connectingHint.length);
+      }
+    };
     setConsoleStatus("run", "流式执行中", `${sn} — ${runLabel}`);
     let receivedAnyChunk = false;
     let finished = false;
@@ -2782,19 +2857,20 @@ async function runConsoleSync() {
         }
         const t = payload.type || evType;
         if (t === "started") {
-          outEl.textContent = "";
+          clearConnectingHint();
           return;
         }
         if (t === "chunk") {
           if (!receivedAnyChunk) {
             receivedAnyChunk = true;
-            if (outEl.textContent.startsWith("[连接中]")) outEl.textContent = "";
+            clearConnectingHint();
           }
           if (payload.text) appendChunk(payload.text);
           if (payload.detected_tunnel_url) setDetectedTunnel(payload.detected_tunnel_url);
           return;
         }
         if (t === "done") {
+          clearConnectingHint();
           finished = true;
           if (payload.detected_tunnel_url) setDetectedTunnel(payload.detected_tunnel_url);
           const sec = payload.elapsed_sec ?? "--";
@@ -2812,6 +2888,7 @@ async function runConsoleSync() {
           return;
         }
         if (t === "error") {
+          clearConnectingHint();
           finished = true;
           appendChunk(`\n[错误] ${payload.error || "远端执行失败"}\n`);
           setConsoleStatus("err", "错误");
@@ -2838,6 +2915,7 @@ async function runConsoleSync() {
         setConsoleStatus("ok", "已结束");
       }
     } catch (err) {
+      clearConnectingHint();
       if (err && err.name === "AbortError") {
         appendChunk("\n=== 已停止执行 ===\n");
         setConsoleStatus("warn", "已停止");
@@ -3835,6 +3913,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   document.getElementById("btn-preset-confirm-import").addEventListener("click", confirmImportPresets);
 
   // 控制台按钮
+  initConsoleAutoClearToggle();
   document.getElementById("btn-exec-sync").addEventListener("click", runConsoleSync);
   document.getElementById("btn-exec-stop")?.addEventListener("click", stopConsoleExec);
   document.getElementById("console-code").addEventListener("keydown", (e) => {

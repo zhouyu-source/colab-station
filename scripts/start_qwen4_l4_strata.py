@@ -5,14 +5,14 @@ Qwen4-35B-A3B Colab L4 (22.5 GiB) PolyStrata (strata-poly CUDA 13) 256K 极速�
 [方案 2 极速版: uv pip 并发装依赖 + 直拉 CUDA 13 引擎 + 跳过 140s SHA-256 + 直写 JSON 启动]
 
 实测指标 (NVIDIA L4 23,034 MiB + 52 GiB RAM):
-  • UD-IQ4_NL (默认，256K 无损 FP16 KV): 显存均衡，推理流畅
-  • UD-Q6_K (高精度可选)              : 更高精度输出（大上下文按需可切 128K/192K）
-  • 引擎/依赖准备阶段                 : 全部与模型下载并行，额外耗时 ≈ 1 秒（彻底绕过 setup.py）
-  • API 协议                          : OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) 双协议
+  • UD-Q6_K_XL (默认，高精推荐) : 搭配 --kv nvfp4 --draft-opt on，Total ~1129 tok/s，Decode ~59 tok/s，AIME24 ~96.7%
+  • UD-IQ4_NL (极速备选)       : 显存更宽松，Total ~1291 tok/s，Decode ~71 tok/s
+  • 引擎/依赖准备阶段          : 全部与模型下载并行，额外耗时 ≈ 1 秒（彻底绕过 setup.py）
+  • API 协议                   : OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) 双协议
 
 用法示例:
   bash /content/drive/MyDrive/AI_Workstation/start_qwen4_l4_strata.sh --tunnel
-  bash /content/drive/MyDrive/AI_Workstation/start_qwen4_l4_strata.sh --model UD-Q6_K --tunnel
+  bash /content/drive/MyDrive/AI_Workstation/start_qwen4_l4_strata.sh --model UD-IQ4_NL --tunnel
 """
 
 from __future__ import annotations
@@ -298,6 +298,25 @@ def find_cu13_lib_dir() -> str:
     return "/usr/local/cuda/lib64"
 
 
+def probe_strata_poly_flags() -> str:
+    """探测当前 strata-poly 二进制 --help 输出以安全适配新版本参数。"""
+    env = dict(os.environ)
+    cu13 = find_cu13_lib_dir()
+    old_ld = env.get("LD_LIBRARY_PATH", "")
+    env["LD_LIBRARY_PATH"] = f"{cu13}:{old_ld}" if old_ld else cu13
+    try:
+        res = subprocess.run(
+            [str(STRATA_POLY_EXE), "--help"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            env=env,
+        )
+        return (res.stdout or "") + "\n" + (res.stderr or "")
+    except Exception:
+        return ""
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description="Qwen4-35B-A3B Colab L4 PolyStrata 一键启动脚本"
@@ -310,8 +329,8 @@ def main() -> None:
     )
     parser.add_argument(
         "--model",
-        default=os.environ.get("MODEL_QUANT", "UD-IQ4_NL"),
-        help="量化版本 ，L4上推荐UD-IQ4_NL（约100tok/s），或UD-Q6_K（约70tok/s)",
+        default=os.environ.get("MODEL_QUANT", "UD-Q6_K_XL"),
+        help="量化版本，默认 UD-Q6_K_XL（高精推荐，搭配 --kv nvfp4 Decode ~59 tok/s），可选 UD-IQ4_NL（极速 ~71 tok/s）",
     )
     parser.add_argument(
         "--ctx",
@@ -351,6 +370,24 @@ def main() -> None:
         default=os.environ.get("VISION", "cpu"),
         choices=["cpu", "gpu", "no"],
         help="多模态视觉看图模块运行方式 (cpu: 默认跑在 CPU 不占显存; gpu: GPU 加速看图但占显存; no: 关闭看图仅纯文本)",
+    )
+    parser.add_argument(
+        "--kv",
+        default=os.environ.get("KV_CACHE", "nvfp4"),
+        choices=["nvfp4", "q8_0", "fp16"],
+        help="KV Cache 精度 (默认 nvfp4 省 45%% 显存，大幅缓解长上下文掉速; 可选 q8_0 或 fp16)",
+    )
+    parser.add_argument(
+        "--draft-opt",
+        default=os.environ.get("DRAFT_OPT", "on"),
+        choices=["on", "off"],
+        help="开启 Qwen4 106K 中英词表与 4-bit MTP Draft Head (on: 默认开启，省显存且中文提速 ~41%%; off: 关闭)",
+    )
+    parser.add_argument(
+        "--ple-direct",
+        action="store_true",
+        default=os.environ.get("PLE_DIRECT") == "1",
+        help="开启 --ple-direct 直接从磁盘读取 PLE(Engram) 表并移出显存预留（极端省内存时启用，默认关闭）",
     )
     args = parser.parse_args()
 
@@ -420,6 +457,7 @@ def main() -> None:
     model_id = f"qwen4-35b-a3b-{slug}"
     cfg_path = POLY_TERM_DIR / f"strata-qwen4-{slug}.json"
     eng_log = POLY_TERM_DIR / f"strata-qwen4-{slug}.log"
+    help_text = probe_strata_poly_flags()
     engine_args = [
         "--model", str(main_gguf),
         "--max-context", str(args.ctx),
@@ -427,6 +465,27 @@ def main() -> None:
         "--conversation-cache-mib", "auto",
         "--vram-reserve-mib", str(args.vram_reserve_mib),
     ]
+    enabled_opts: list[str] = []
+    if args.kv != "fp16":
+        if (not help_text) or ("--kv" in help_text):
+            engine_args.extend(["--kv", args.kv])
+            enabled_opts.append(f"kv={args.kv}")
+        else:
+            log(f"[启动阶段] ⚠️ 当前 strata-poly 版本不支持 --kv，已跳过 {args.kv}")
+    if args.draft_opt == "on":
+        draft_vocab = POLY_TERM_DIR / "data/draft_vocab.bin"
+        if draft_vocab.is_file() and ((not help_text) or ("--draft-vocab-file" in help_text)):
+            engine_args.extend(["--draft-vocab-file", str(draft_vocab)])
+            enabled_opts.append("draft_vocab=106K")
+        if (not help_text) or ("--draft-head-q4" in help_text):
+            engine_args.append("--draft-head-q4")
+            enabled_opts.append("draft_head=q4")
+    if args.ple_direct:
+        if (not help_text) or ("--ple-direct" in help_text):
+            engine_args.append("--ple-direct")
+            enabled_opts.append("ple_direct=on")
+        else:
+            log("[启动阶段] ⚠️ 当前 strata-poly 版本不支持 --ple-direct，已跳过")
     cfg: dict = {
         "exe": str(STRATA_POLY_EXE),
         "args": engine_args,
@@ -458,7 +517,8 @@ def main() -> None:
 
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
 
-    log(f"[启动阶段] 拉起 PolyStrata 服务 ({model_id}, ctx={args.ctx}, reserve={args.vram_reserve_mib}MiB) ...")
+    opt_summary = f", {', '.join(enabled_opts)}" if enabled_opts else ""
+    log(f"[启动阶段] 拉起 PolyStrata 服务 ({model_id}, ctx={args.ctx}, reserve={args.vram_reserve_mib}MiB{opt_summary}) ...")
     with open(srv_log, "wb") as lf:
         srv_proc = subprocess.Popen(
             [
@@ -531,7 +591,8 @@ def main() -> None:
         print("  • 公网隧道地址  : 未开启 (如需公网访问请追加 --tunnel 参数)", flush=True)
     print("  • API 协议      : OpenAI (/v1/chat/completions) + Anthropic (/v1/messages) 原生双协议", flush=True)
     print(f"  • 模型名称      : {model_id}", flush=True)
-    print(f"  • 上下文长度    : {args.ctx} ({ctx_k}K tokens，无损 FP16 KV + 8 GiB RAM 多对话缓存)", flush=True)
+    kv_desc = "NVFP4-G16 KV" if args.kv == "nvfp4" else ("Q8_0 KV" if args.kv == "q8_0" else "无损 FP16 KV")
+    print(f"  • 上下文长度    : {args.ctx} ({ctx_k}K tokens，{kv_desc} + 8 GiB RAM 多对话缓存)", flush=True)
     print(f"  • API Key       : {api_key or '<未启用鉴权>'}", flush=True)
     print('  • 思考档位      : 原生支持思考模式；API 按次可调 reasoning_effort: "off" | "low" | "high" | "xhigh"', flush=True)
     print("=" * 68 + "\n", flush=True)
